@@ -105,6 +105,9 @@ lanes for overlapping slices. In a GPU-timed command buffer, an encoder without 
 slice after the preceding encoder or at the command buffer start. It has `gpu_time: false` and `estimated: true`.
 When the command buffer has no GPU span, its encoders use a separate CPU encode time queue track.
 The **CPU encode** tracks show the work of creating and ending encoders on each CPU thread.
+The **CPU submit** tracks show Metal 3 and Metal 4 commit timestamps and CPU durations for Metal 4
+`waitForEvent:value:` and `waitForDrawable:` calls. These durations measure time inside the native queue methods.
+The Metal 3 command-buffer wait and shared-event CPU wait methods have no hooks.
 
 Arrows show fence waits, event waits and work that completed before the next commit. Event arrows start on the
 signalling command buffer. Each command buffer can receive one completed arrow from the latest observed completion
@@ -138,7 +141,7 @@ python3 -I tools/fencepost-compare.py A.json B.json --json
 ```
 
 `--frames N:M` selects recorded frame numbers inclusively in both traces. Omit it to include all recorded frames.
-The table shows the median, nearest-rank p90 and maximum of the frame values, plus each trace's total and the ratio
+The table shows the median, nearest-rank p90 and maximum of each metric's samples, plus each trace's total and the ratio
 of B's total to A's. Rows with the largest fold change come first in either direction. Missing measurements and
 ratios with a zero baseline display as `n/a` (`null` in JSON). JSON also includes the selected frame numbers and the
 sample count for each metric. A total requires a value for every selected frame.
@@ -151,7 +154,10 @@ sample count for each metric. A total requires a value for every selected frame.
 | Render, compute and blit encoders | Counts of the corresponding encoder slices using `args.frame`. Counts are unavailable when the number of encoder records disagrees with the frame's encoder total. |
 | Draws and dispatches | Optional `args.draws` on render encoder slices and `args.dispatches` on compute encoder slices. The built-in writer currently emits neither, so those rows appear only when supplied by a trace. |
 | Fence and event wait entries | Lengths of the encoder's `fence_waits` and `event_waits` arrays. Metal 4 fence waits come from `fence wait` entries in `mtl4_sync`. An active event wait can appear on multiple encoders. Each recorded entry contributes to the count. |
-| Wait time and CPU commit gaps | Currently unavailable. Fence and event arrows show dependencies and the CPU encode slices time encoder creation through end of encoding. The trace has no wait durations or CPU commit timestamps. |
+| Wait time | Sum of `cpu wait` slice durations per frame, in milliseconds. Each call contributes its full duration to the frame active when it starts. A frame with CPU timing and no recorded waits contributes zero. |
+| CPU commit gaps | Difference between consecutive `cpu commit` instants in the same frame, in milliseconds, across all threads and queues. Each gap contributes one sample. A Metal 4 batch contributes one commit instant. Frames with fewer than two commits contribute no gaps. |
+
+Older traces without the `cpu_timing` flag in process metadata show `n/a` for both CPU metrics.
 
 ## Metal 4
 

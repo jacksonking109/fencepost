@@ -84,12 +84,22 @@ def read_frames(events, window):
     first_buffer_frame = {}
     first_commit_frame = {}
     commits = []
+    cpu_commits = defaultdict(list)
+    cpu_waits = defaultdict(float)
+    cpu_timing = False
     for event in events:
-        if event.get("ph") != "X":
-            continue
+        phase = event.get("ph")
         kind = event.get("cat")
         data = event.get("args", {})
-        if kind == "frame" and "frame" in data:
+        if phase == "M" and event.get("name") == "process_name":
+            cpu_timing |= data.get("cpu_timing") is True
+        elif phase == "i" and kind == "cpu commit":
+            cpu_commits[data["frame"]].append(event["ts"])
+        elif phase != "X":
+            continue
+        elif kind == "cpu wait":
+            cpu_waits[data["frame"]] += event["dur"]
+        elif kind == "frame" and "frame" in data:
             frames[data["frame"]] = event
         elif kind in ENCODERS and "frame" in data:
             frame = data["frame"]
@@ -119,6 +129,10 @@ def read_frames(events, window):
             "frame_time": event["dur"] / 1000,
             "gpu_time": span_time(sorted(gpu_spans[frame])),
         }
+        if cpu_timing:
+            timestamps = sorted(cpu_commits[frame])
+            row["wait_time"] = cpu_waits[frame] / 1000
+            row["cpu_commit_gap"] = [(b - a) / 1000 for a, b in zip(timestamps, timestamps[1:])]
         values[frame] = row
         records = encoders[frame]
         if event["args"].get("encoders", len(records)) != len(records):
@@ -138,11 +152,12 @@ def read_frames(events, window):
 
 
 def summarize(rows, metric):
-    values = sorted(row[metric] for row in rows.values() if row.get(metric) is not None)
+    recorded = [row[metric] for row in rows.values() if row.get(metric) is not None]
+    values = sorted(gap for gaps in recorded for gap in gaps) if metric == "cpu_commit_gap" else sorted(recorded)
     result = dict(samples=len(values), median=None, p90=None, max=None, total=None)
     if values:
         result.update(median=median(values), p90=values[ceil(0.9 * len(values)) - 1], max=values[-1])
-        if len(values) == len(rows):
+        if len(recorded) == len(rows):
             result["total"] = sum(values)
     return result
 
