@@ -298,7 +298,13 @@ def check_trace(events, args):
         assert all(m["args"]["from_uid"] in encoders for m in markers)
     if args.shape:
         first, last = args.frames or (1, 2)
-        check_shape(encoders, slices, flows, markers, frames, set(range(first, last + 1)) & {1, 2}, summary)
+        selected = set(range(first, last + 1)) & {1, 2}
+        check_shape(encoders, slices, flows, markers, frames, selected, summary)
+        commits = [event for event in events if event.get("cat") == "cpu commit"]
+        assert Counter(event["args"]["frame"] for event in commits) == Counter(selected), commits
+        for event in commits:
+            assert event["ph"] == "i" and event["s"] == "t" and "dur" not in event, event
+            assert event["args"]["metal"] == 3 and track_names[event["tid"]].startswith("CPU submit "), event
     if args.mtl4_timing:
         check_mtl4_timing(args.mtl4_timing, encoders, command_buffers, markers, summary)
     print(f"{args.trace}: {len(slices)} X slices, {len(encoders)} encoders ({summary['sampled']} GPU), "
