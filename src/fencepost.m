@@ -773,7 +773,7 @@ static fp_trace_endpoint g_trace_completed[FP_MAXQ];
 static char g_trace_queue_labels[FP_MAXQ][64];
 static fp_trace_track g_trace_tracks[FP_MAXQ][TR_QUEUE_TRACKS];
 static fp_trace_frame *g_trace_frames, **g_trace_frame_tail = &g_trace_frames;
-static CFMutableDictionaryRef g_trace_nodes, g_trace_threads;
+static CFMutableDictionaryRef g_trace_nodes, g_trace_threads, g_trace_submit_threads;
 static fp_trace_device *g_trace_devices;
 static const char g_trace_owner_key;
 
@@ -1194,7 +1194,7 @@ static void trace_start(void)
     trace_header(f, 'M', 0, 0, NULL, "process_name");
     fputs(",\"ts\":0.000,\"args\":{\"name\":", f);
     trace_string(f, [[NSProcessInfo processInfo] processName].UTF8String);
-    fputs("}}", f);
+    fputs(",\"cpu_timing\":true}}", f);
     trace_write(TRACE_METADATA, f, &record, &length, 1);
 }
 
@@ -1278,6 +1278,66 @@ static void trace_slice(FILE *f, const fp_trace_span *span, const char *kind, co
     trace_header(f, 'X', span->tid, span->start, kind, name);
     fputs(",\"dur\":", f);
     trace_us(f, (int64_t)(span->end - span->start));
+}
+
+/* g_lock is held. Top-level calls on a thread never overlap on this track. */
+static void trace_cpu_submit(fp_trace_span span, const char *name, int wait, int mtl4)
+{
+    uint64_t thread = 0;
+    pthread_threadid_np(NULL, &thread);
+    span.tid = (int)(uintptr_t)CFDictionaryGetValue(g_trace_submit_threads, TRACE_KEY(thread));
+    if (!span.tid) {
+        char title[64];
+        snprintf(title, sizeof title, "CPU submit %llu", TRACE_U64(thread));
+        span.tid = trace_name_track(title);
+        CFDictionarySetValue(g_trace_submit_threads, TRACE_KEY(thread), TRACE_KEY(span.tid));
+    }
+    char *record = NULL;
+    size_t length = 0;
+    FILE *f = open_memstream(&record, &length);
+    if (f) {
+        if (wait) trace_slice(f, &span, "cpu wait", name);
+        else {
+            trace_header(f, 'i', span.tid, span.start, "cpu commit", name);
+            fputs(",\"s\":\"t\"", f);
+        }
+        fprintf(f, ",\"args\":{\"frame\":%llu,\"metal\":%d}}", TRACE_U64(span.frame + 1), mtl4 ? 4 : 3);
+    }
+    trace_write(span.frame, f, &record, &length, 1);
+}
+
+static void trace_cpu_commit_locked(int mtl4)
+{
+    if (g_trace_stopped || !trace_frame_selected(g_frame_cur)) return;
+    if (!g_trace_origin) trace_start();
+    fp_trace_span span = { .frame = g_frame_cur, .start = trace_clock() };
+    trace_cpu_submit(span, mtl4 ? "MTL4 commit" : "MTLCommandBuffer commit", 0, mtl4);
+}
+
+static void trace_mtl4_cpu_commit(void)
+{
+    pthread_mutex_lock(&g_lock);
+    trace_cpu_commit_locked(1);
+    pthread_mutex_unlock(&g_lock);
+}
+
+static uint64_t trace_cpu_wait_begin(uint64_t *frame)
+{
+    pthread_mutex_lock(&g_lock);
+    *frame = g_frame_cur;
+    int selected = !g_trace_stopped && trace_frame_selected(*frame);
+    if (selected && !g_trace_origin) trace_start();
+    pthread_mutex_unlock(&g_lock);
+    return selected ? trace_clock() : 0;
+}
+
+static void trace_cpu_wait_end(uint64_t frame, uint64_t start, SEL selector)
+{
+    fp_trace_span span = { .frame = frame, .start = start, .end = trace_clock() };
+    pthread_mutex_lock(&g_lock);
+    if (!g_trace_stopped && (!g_ring || frame >= g_ring_floor))
+        trace_cpu_submit(span, sel_getName(selector), 1, 1);
+    pthread_mutex_unlock(&g_lock);
 }
 
 static fp_trace_encoder *trace_live_encoder(uint64_t uid)
@@ -6387,6 +6447,7 @@ static void h_cb_commit(id self, SEL _cmd)
             }
         }
         pthread_mutex_lock(&g_lock);
+        if (g_trace_enabled) trace_cpu_commit_locked(0);
         if (g_capture_busy) g_capture_last_commit = trace_clock();
         fp_cb *c = cb_find_open((void *)self);
         if (c && c->state == 1) {
@@ -6887,6 +6948,7 @@ static MTL4CommitOptions *mtl4_submit_options(id queue, const id *buffers, NSUIn
 static void h_mtl4_commit(id self, SEL _cmd, const id *buffers, NSUInteger count)
 {
     ENTER;
+    if (__builtin_expect(g_trace_enabled, 0) && OUTER) trace_mtl4_cpu_commit();
     const int capture = g_capture_available;
     uint64_t generation = 0;
     fp_capture_submit submit = {0};
@@ -6920,6 +6982,7 @@ static void h_mtl4_commit(id self, SEL _cmd, const id *buffers, NSUInteger count
 static void h_mtl4_commit_opts(id self, SEL _cmd, const id *buffers, NSUInteger count, id options)
 {
     ENTER;
+    if (__builtin_expect(g_trace_enabled, 0) && OUTER) trace_mtl4_cpu_commit();
     const int capture = g_capture_available;
     uint64_t generation = 0;
     fp_capture_submit submit = {0};
@@ -7014,7 +7077,10 @@ static void h_mtl4_wait(id self, SEL _cmd, id event, uint64_t value)
 {
     ENTER;
     if (OUTER) mtl4_record_event(self, (fp_item){ 2, 0, event_key(event, 0), value });
+    uint64_t frame = 0;
+    uint64_t start = __builtin_expect(g_trace_enabled, 0) && OUTER ? trace_cpu_wait_begin(&frame) : 0;
     ORIG(H_4_WAIT, void (*)(id, SEL, id, uint64_t))(self, _cmd, event, value);
+    if (start) trace_cpu_wait_end(frame, start, _cmd);
     LEAVE;
 }
 
@@ -7045,9 +7111,12 @@ static void h_mtl4_drawable_signal(id self, SEL _cmd, id drawable)
 static void h_mtl4_drawable_wait(id self, SEL _cmd, id drawable)
 {
     /* This acquires the drawable for upcoming work, which ends at signalDrawable:. */
-    tl_depth++;
+    ENTER;
+    uint64_t frame = 0;
+    uint64_t start = __builtin_expect(g_trace_enabled, 0) && OUTER ? trace_cpu_wait_begin(&frame) : 0;
     ORIG(H_4_DRAWABLE_WAIT, void (*)(id, SEL, id))(self, _cmd, drawable);
-    tl_depth--;
+    if (start) trace_cpu_wait_end(frame, start, _cmd);
+    LEAVE;
 }
 
 /* shared event, CPU side */
@@ -8010,6 +8079,7 @@ static void trace_init(const char *path)
     g_trace_history = calloc(FP_POOL, sizeof *g_trace_history);
     g_trace_nodes = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
     g_trace_threads = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+    g_trace_submit_threads = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
     if (g_trace) {
         setvbuf(g_trace, NULL, _IOFBF, 64 * 1024);
         fputc('[', g_trace);
