@@ -521,7 +521,7 @@ for slice in arm64 x86_64; do
     arch "-$slice" -e DYLD_INSERT_LIBRARIES="$PWD/out/libfencepost.dylib" out/fptest
     arch "-$slice" -e DYLD_INSERT_LIBRARIES="$PWD/out/libfencepost.dylib" \
         -e FENCEPOST_TRACE="out/fptest-$slice.json" out/fptest
-    python3 -I tests/trace_check.py --cpu-wait waitUntilCompleted --cpu-wait waitUntilScheduled "out/fptest-$slice.json"
+    python3 -I tests/trace_check.py --fptest --cpu-wait waitUntilCompleted --cpu-wait waitUntilScheduled "out/fptest-$slice.json"
     arch "-$slice" -e DYLD_INSERT_LIBRARIES="$PWD/out/libfencepost.dylib" \
         -e FENCEPOST_TRACE="out/tracetest-$slice.json" -e FENCEPOST_MAX_REPORTS=0 out/tracetest
     python3 -I tests/trace_check.py --shape "out/tracetest-$slice.json"
@@ -530,8 +530,9 @@ for slice in arm64 x86_64; do
 done
 ```
 
-On a Metal 4 device, run `python3 -I tests/compare_check.py arm64` to compare the `mtl4frames` default and
-`--many-waits` traces and check CPU waits in `--drawable` mode. The checker also accepts `x86_64` for Rosetta.
+On a Metal 4 device, run `python3 -I tests/compare_check.py arm64` to check `mtl4frames` waits, timings and
+encoder counts, and compare different draw counts from `mtl4bench`. The checker also accepts `x86_64` for Rosetta.
+Set `FENCEPOST_BENCH_FRAMES=1` with tracing enabled to mark the benchmark's existing iterations as frames.
 
 Run the Metal 4 checks and benchmarks:
 

@@ -1314,7 +1314,8 @@ static void trace_cpu_submit(fp_trace_span span, const char *name, const char *w
     pthread_threadid_np(NULL, &thread);
     char title[64];
     snprintf(title, sizeof title, "CPU submit %llu", TRACE_U64(thread));
-    span.tid = trace_submit_track(thread, title)->lanes[0].tid;
+    fp_trace_track *track = trace_submit_track(thread, title);
+    span.tid = wait_kind ? trace_lane(track, title, &span) : track->lanes[0].tid;
     char *record = NULL;
     size_t length = 0;
     FILE *f = open_memstream(&record, &length);
@@ -1355,7 +1356,8 @@ static void trace_encoder_cpu(const fp_trace_encoder *e, const char *name)
     snprintf(title, sizeof title, "CPU submit %llu", TRACE_U64(e->thread));
     fp_trace_track *track = trace_submit_track(e->thread, title);
     fp_trace_span creation = { .frame = e->span.frame, .start = e->creation_start,
-                               .end = e->creation_end, .tid = track->lanes[0].tid };
+                               .end = e->creation_end };
+    creation.tid = trace_lane(track, title, &creation);
     trace_encoder_cpu_slice(e, &creation, "cpu encoder creation", sel_getName(e->factory));
     fp_trace_span open = { .frame = e->span.frame, .start = e->creation_end, .end = e->native_end };
     open.tid = trace_lane(track, title, &open);

@@ -20,6 +20,7 @@ static NSString *const shader = @"#include <metal_stdlib>\n"
 static const float vertices[][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
 static const MTLViewport viewport = {0, 0, 1, 1, 0, 1};
 static const uint8_t colors[][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}};
+static void (*trace_frame)(id);
 
 static BOOL failure(NSString *operation, NSError *error)
 {
@@ -60,6 +61,7 @@ static BOOL runMetal3(id<MTLDevice> device, id<MTLRenderPipelineState> pipeline,
             [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         [render endEncoding];
+        if (trace_frame) trace_frame(commands);
         [commands commit];
         uint64_t elapsed = mach_absolute_time() - start;
         [commands waitUntilCompleted];
@@ -145,6 +147,7 @@ static BOOL runMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue, id<MTLRe
             [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         [render endEncoding];
+        if (trace_frame) trace_frame(commands);
         [commands endCommandBuffer];
         [queue commit:&commands count:1 options:commit];
         uint64_t elapsed = mach_absolute_time() - start;
@@ -221,6 +224,8 @@ static int pipelines(void)
 
 static int benchmark(BOOL metal4, BOOL commit_heavy, NSUInteger draws)
 {
+    /* Optional CPU-only markers expose the existing iterations to the compare tool. */
+    if (getenv("FENCEPOST_BENCH_FRAMES")) trace_frame = dlsym(RTLD_DEFAULT, "fencepost_frame");
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) {
         puts("skip: Metal returned no default device");

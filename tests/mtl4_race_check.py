@@ -72,6 +72,9 @@ def check_run(arch, directory, program, mode, env, run_index, baseline, **extra)
     expected = int(mode in WHY)
     assert len(races) == expected, (mode, result.stderr)
     events = json.loads(path.read_text())
+    if program == "mtl4test":
+        encoders = [e["args"] for e in events if e.get("cat") == "compute"]
+        assert len(encoders) == 2 and all(e["dispatches"] == 1 for e in encoders), encoders
     summary = events[-1]["args"]
     # FENCEPOST_MTL4_RW=possible downgrades only read-write buffers.
     certain = expected and not (mode == "nobarrier" and extra.get("FENCEPOST_MTL4_RW") == "possible")

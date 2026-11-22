@@ -5,10 +5,13 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 import json
 from pathlib import Path
+import runpy
 
 
 ENCODERS = {"blit", "compute", "render", "machine learning"}
 CPU_WAIT_SELECTORS = {"waitUntilCompleted", "waitUntilScheduled", "waitUntilSignaledValue:timeoutMS:", "nextDrawable"}
+CPU_ENCODER_CATEGORIES = ("cpu encoder creation", "cpu encoder open")
+WORK_FIELDS = ("draws", "dispatches", "indirect_calls", "icb_executes")
 FLOW_CATEGORIES = {"fence", "event", "completed", "race", "order"}
 MARKER_PREFIXES = {
     "RACE ": "race",
@@ -147,6 +150,69 @@ def check_mtl4_timing(case, encoders, command_buffers, markers, summary):
         assert empty["args"].get("estimated") and reused["args"]["gpu_time"]
 
 
+def check_encoder_metrics(encoders, slices, track_names, require_cpu=False):
+    timing = defaultdict(dict)
+    for event in slices:
+        category = event["cat"]
+        if category not in CPU_ENCODER_CATEGORIES:
+            continue
+        args = event["args"]
+        uid = args["uid"]
+        encoder = encoders[uid]["args"]
+        assert category not in timing[uid] and args["frame"] == encoder["frame"], event
+        assert args["kind"] == encoder["kind"] and args["metal"] == (4 if "logical_cb" in encoder else 3), event
+        assert track_names[event["tid"]].startswith("CPU submit "), event
+        timing[uid][category] = event
+    if require_cpu:
+        assert timing.keys() == encoders.keys(), (timing.keys(), encoders.keys())
+    for uid, events in timing.items():
+        if not require_cpu and len(events) < 2:
+            continue
+        creation, opened = (events[category] for category in CPU_ENCODER_CATEGORIES)
+        tracks = [track_names[event["tid"]].split(" lane ")[0] for event in (creation, opened)]
+        assert tracks[0] == tracks[1] and slice_end(creation) == opened["ts"], (creation, opened)
+        assert creation["name"].endswith(("CommandEncoder", "Descriptor:", "DispatchType:", "options:")), creation
+
+    for event in encoders.values():
+        data = event["args"]
+        if event["cat"] in ("render", "compute"):
+            assert all(type(data[field]) is int and data[field] >= 0 for field in WORK_FIELDS), data
+        if event["cat"] == "render":
+            slots = [a["slot"] for a in data["attachments"]]
+            assert sorted(set(slots)) == slots and all(0 <= slot <= 9 for slot in slots), data
+            for attachment in data["attachments"]:
+                assert (attachment["texture"] > 0 and 0 <= attachment["load_action"] <= 2
+                        and 0 <= attachment["store_action"] <= 5), attachment
+
+
+def check_fptest(encoders, frames):
+    renders = []
+    last = max(event["args"]["frame"] for event in frames)
+    for event in encoders.values():
+        kind, data = event["cat"], event["args"]
+        assert "logical_cb" not in data
+        if kind in ("render", "compute"):
+            assert all(data[field] == 0 for field in WORK_FIELDS), event
+        if kind == "render" and data["frame"] > last:
+            renders.append(data)
+    renders.sort(key=lambda data: data["queue_seq"])
+    assert len(renders) == 16, renders
+    pairs = list(zip(renders[::2], renders[1::2]))
+    expected = ((0, 0), (1, 1), (0, 0), (1, 1), (1, 0), (2, 2), (2, 2), (2, 2))
+    for index, ((a, b), actions) in enumerate(zip(pairs, expected)):
+        first, = a["attachments"]
+        second, = b["attachments"]
+        slot = 8 if index < 5 else 0
+        assert first["slot"] == second["slot"] == slot and first["texture"] == second["texture"]
+        assert (first["load_action"], second["load_action"]) == (2, 1 if index == 4 else 2)
+        assert (first["store_action"], second["store_action"]) == actions
+    assert len({a["attachments"][0]["texture"] for a, _ in pairs}) == len(pairs)
+    assert [a["attachments"][0]["resolve_texture"] == b["attachments"][0]["resolve_texture"]
+            for a, b in pairs[-3:]] == [False, False, True]
+    compare_tool = Path(__file__).resolve().parents[1] / "tools/fencepost-compare.py"
+    assert runpy.run_path(str(compare_tool))["attachment_pairs"](renders) == 1
+
+
 def check_trace(events, args):
     assert len({event["pid"] for event in events}) == 1
     summaries = [event for event in events if event["name"] == "fencepost summary"]
@@ -195,6 +261,12 @@ def check_trace(events, args):
     for tid, spans in intervals.items():
         spans.sort()
         assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:])), track_names[tid]
+    process, = (event["args"] for event in events if event["name"] == "process_name")
+    if process.get("encoder_work") and process.get("encoder_cpu"):
+        check_encoder_metrics(encoders, slices, track_names, require_cpu=args.fptest)
+    if args.fptest:
+        assert process.get("encoder_work") is process.get("encoder_cpu") is True
+        check_fptest(encoders, frames)
     assert len(encoders) == summary["encoders_traced"]
     assert sum(event["args"]["gpu_time"] for event in encoders.values()) == summary["sampled"]
     if args.cpu_only:
@@ -335,6 +407,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
     parser.add_argument("--shape", action="store_true", help="check tracetest's exact encoders, flows and marker")
+    parser.add_argument("--fptest", action="store_true", help="check fptest's encoder and attachment metrics")
     parser.add_argument("--frames", metavar="A:B", help="expect only this inclusive capture range")
     parser.add_argument("--cpu-only", action="store_true", help="expect no sampled GPU encoder times")
     parser.add_argument("--cpu-wait", action="append", default=[], choices=sorted(CPU_WAIT_SELECTORS),
