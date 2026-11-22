@@ -22,6 +22,7 @@ METRICS = (
     ("fence_waits", "Fence wait entries", "count"),
     ("event_waits", "Event wait entries", "count"),
     ("encoded_queue_waits", "Encoded queue waits", "count"),
+    ("cpu_blocked", "CPU blocked", "ms"),
     ("cpu_commit_gap", "CPU commit gaps", "ms"),
 )
 
@@ -85,14 +86,17 @@ def read_frames(events, window):
     first_commit_frame = {}
     commits = []
     cpu_commits = defaultdict(list)
+    cpu_waits = defaultdict(Counter)
     encoded_queue_waits = Counter()
     cpu_timing = False
+    cpu_wait_timing = False
     for event in events:
         phase = event.get("ph")
         kind = event.get("cat")
         data = event.get("args", {})
         if phase == "M" and event.get("name") == "process_name":
             cpu_timing |= data.get("cpu_timing") is True
+            cpu_wait_timing |= data.get("cpu_waits") is True
         elif phase == "i" and kind == "cpu commit":
             cpu_commits[data["frame"]].append(event["ts"])
         elif phase != "X":
@@ -102,6 +106,8 @@ def read_frames(events, window):
         ):
             # Older traces mislabeled these Metal 4 queue methods as CPU waits.
             encoded_queue_waits[data["frame"]] += 1
+        elif kind == "cpu wait":
+            cpu_waits[data["frame"]][event["name"]] += event["dur"]
         elif kind == "frame" and "frame" in data:
             frames[data["frame"]] = event
         elif kind in ENCODERS and "frame" in data:
@@ -136,6 +142,10 @@ def read_frames(events, window):
             timestamps = sorted(cpu_commits[frame])
             row["encoded_queue_waits"] = encoded_queue_waits[frame]
             row["cpu_commit_gap"] = [(b - a) / 1000 for a, b in zip(timestamps, timestamps[1:])]
+        if cpu_wait_timing:
+            durations = cpu_waits[frame]
+            row["cpu_blocked"] = sum(durations.values()) / 1000
+            row["cpu_blocked_by_selector"] = {selector: duration / 1000 for selector, duration in durations.items()}
         values[frame] = row
         records = encoders[frame]
         if event["args"].get("encoders", len(records)) != len(records):
@@ -154,8 +164,10 @@ def read_frames(events, window):
     return values
 
 
-def summarize(rows, metric):
+def summarize(rows, metric, selector=None):
     recorded = [row[metric] for row in rows.values() if row.get(metric) is not None]
+    if selector is not None:
+        recorded = [durations.get(selector, 0) for durations in recorded]
     values = sorted(gap for gaps in recorded for gap in gaps) if metric == "cpu_commit_gap" else sorted(recorded)
     result = dict(samples=len(values), median=None, p90=None, max=None, total=None)
     if values:
@@ -174,17 +186,29 @@ def difference(metric):
     return max(a, b) / min(a, b) if a and b else inf
 
 
+def compare_metric(a, b, key, selector=None):
+    first, second = summarize(a, key, selector), summarize(b, key, selector)
+    ratio = None
+    if first["total"] and second["total"] is not None:
+        ratio = second["total"] / first["total"]
+    return dict(a=first, b=second, ratio=ratio)
+
+
 def compare(a, b):
     metrics = []
     for key, name, unit in METRICS:
-        first, second = summarize(a, key), summarize(b, key)
-        if key in ("draws", "dispatches") and not (first["samples"] or second["samples"]):
+        result = compare_metric(a, b, key)
+        if key in ("draws", "dispatches") and not (result["a"]["samples"] or result["b"]["samples"]):
             continue
-        ratio = None
-        if first["total"] and second["total"] is not None:
-            ratio = second["total"] / first["total"]
-        metrics.append(dict(metric=key, name=name, unit=unit, a=first, b=second, ratio=ratio))
-    return dict(frames={"a": list(a), "b": list(b)}, metrics=sorted(metrics, key=difference, reverse=True))
+        metrics.append(dict(metric=key, name=name, unit=unit, **result))
+    selector_key = "cpu_blocked_by_selector"
+    selectors = set()
+    for rows in (a, b):
+        for row in rows.values():
+            selectors.update(row.get(selector_key, {}))
+    return dict(frames={"a": list(a), "b": list(b)}, metrics=sorted(metrics, key=difference, reverse=True),
+                cpu_blocked_by_selector={selector: compare_metric(a, b, selector_key, selector)
+                                         for selector in sorted(selectors)})
 
 
 def print_table(result):

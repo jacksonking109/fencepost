@@ -105,9 +105,9 @@ lanes for overlapping slices. In a GPU-timed command buffer, an encoder without 
 slice after the preceding encoder or at the command buffer start. It has `gpu_time: false` and `estimated: true`.
 When the command buffer has no GPU span, its encoders use a separate CPU encode time queue track.
 The **CPU encode** tracks show the work of creating and ending encoders on each CPU thread.
-The **CPU submit** tracks show Metal 3 and Metal 4 commit timestamps and CPU durations for Metal 4
-`waitForEvent:value:` and `waitForDrawable:` calls. These durations measure time inside the native queue methods.
-The Metal 3 command-buffer wait and shared-event CPU wait methods have no hooks.
+The **CPU submit** tracks show Metal 3 and Metal 4 commit timestamps and wall-clock time in blocking Metal
+calls. Shared-event wait slices include whether the wait timed out. Metal 4 queue `waitForEvent:value:` and
+`waitForDrawable:` appear as `queue wait (encoded)` slices. These calls encode GPU dependencies.
 
 Arrows show fence waits, event waits and work that completed before the next commit. Event arrows start on the
 signalling command buffer. Each command buffer can receive one completed arrow from the latest observed completion
@@ -154,10 +154,16 @@ sample count for each metric. A total requires a value for every selected frame.
 | Render, compute and blit encoders | Counts of the corresponding encoder slices using `args.frame`. Counts are unavailable when the number of encoder records disagrees with the frame's encoder total. |
 | Draws and dispatches | Optional `args.draws` on render encoder slices and `args.dispatches` on compute encoder slices. The built-in writer currently emits neither, so those rows appear only when supplied by a trace. |
 | Fence and event wait entries | Lengths of the encoder's `fence_waits` and `event_waits` arrays. Metal 4 fence waits come from `fence wait` entries in `mtl4_sync`. An active event wait can appear on multiple encoders. Each recorded entry contributes to the count. |
-| Wait time | Sum of `cpu wait` slice durations per frame, in milliseconds. Each call contributes its full duration to the frame active when it starts. A frame with CPU timing and no recorded waits contributes zero. |
+| Encoded queue waits | Count of calls to Metal 4 queue `waitForEvent:value:` and `waitForDrawable:` per frame. Each call is counted once. |
+| CPU blocked | Sum of wall-clock time per frame, in milliseconds, in `waitUntilCompleted`, `waitUntilScheduled`, `waitUntilSignaledValue:timeoutMS:` and `nextDrawable`. Each call contributes its full duration to the frame active when it starts. Times on different CPU threads are added even if they overlap. A recorded frame with no calls contributes zero. JSON includes the same per-frame statistics in milliseconds for each observed selector under `cpu_blocked_by_selector`. |
 | CPU commit gaps | Difference between consecutive `cpu commit` instants in the same frame, in milliseconds, across all threads and queues. Each gap contributes one sample. A Metal 4 batch contributes one commit instant. Frames with fewer than two commits contribute no gaps. |
 
-Older traces without the `cpu_timing` flag in process metadata show `n/a` for both CPU metrics.
+The wait hooks install only when `FENCEPOST_TRACE` enables tracing. CPU blocked covers the four Metal calls
+listed above. It omits Wine/NT waits, application semaphores and other waits outside those calls.
+
+Older traces without the `cpu_timing` flag in process metadata show `n/a` for encoded queue waits and CPU commit
+gaps. Traces without the `cpu_waits` flag show `n/a` for CPU blocked. Compare counts older Metal 4 queue waits
+under Encoded queue waits even when the trace labeled them `cpu wait`.
 
 ## Metal 4
 
