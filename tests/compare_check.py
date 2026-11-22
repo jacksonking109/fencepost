@@ -44,7 +44,7 @@ def check_cpu_events(events, waits_per_frame):
     waits = {frame: [] for frame in frames}
     for event in events:
         kind = event.get("cat")
-        if kind not in ("cpu commit", "cpu wait"):
+        if kind not in ("cpu commit", "queue wait (encoded)"):
             continue
         args = event["args"]
         assert event["tid"] in tracks and args["metal"] == 4, event
@@ -59,7 +59,7 @@ def check_cpu_events(events, waits_per_frame):
         first, last = stamps
         assert first < last and len(waits[frame]) == waits_per_frame, (stamps, waits[frame])
         assert all(first <= start <= last for start, _ in waits[frame]), (stamps, waits[frame])
-    return sum(duration for _, duration in waits[1]) / 1000, (commits[1][1] - commits[1][0]) / 1000
+    return len(waits[1]), (commits[1][1] - commits[1][0]) / 1000
 
 
 def check_report(report, a_frames, b_frames):
@@ -67,20 +67,19 @@ def check_report(report, a_frames, b_frames):
     metrics = {row["metric"]: row for row in report["metrics"]}
     waits = metrics["event_waits"]
     assert waits["ratio"] == (80 * len(b_frames)) / (2 * len(a_frames)), waits
-    for side, wait_count in (("a", 2), ("b", 80)):
+    for side, wait_count in (("a", 1), ("b", 40)):
         frame_count = len(report["frames"][side])
         for metric, per_frame in (("command_buffers", 3), ("render", 2), ("compute", 1),
-                                  ("blit", 0), ("fence_waits", 0), ("event_waits", wait_count)):
+                                  ("blit", 0), ("fence_waits", 0), ("event_waits", 2 * wait_count),
+                                  ("encoded_queue_waits", wait_count)):
             stats = metrics[metric][side]
             assert stats == dict(samples=frame_count, median=per_frame, p90=per_frame,
                                  max=per_frame, total=per_frame * frame_count), (metric, side, stats)
         for metric in ("frame_time", "gpu_time"):
             stats = metrics[metric][side]
             assert stats["samples"] == frame_count and stats["median"] > 0, (metric, side, stats)
-        for metric in ("wait_time", "cpu_commit_gap"):
-            stats = metrics[metric][side]
-            assert stats["samples"] == frame_count and stats["total"] > 0, (metric, side, stats)
-    assert metrics["wait_time"]["b"]["median"] > metrics["wait_time"]["a"]["median"], metrics["wait_time"]
+        stats = metrics["cpu_commit_gap"][side]
+        assert stats["samples"] == frame_count and stats["total"] > 0, (side, stats)
     assert report["metrics"].index(waits) < report["metrics"].index(metrics["command_buffers"])
     assert metrics["blit"]["ratio"] is None
     assert "draws" not in metrics and "dispatches" not in metrics
@@ -102,7 +101,7 @@ def main():
         one_frame = json.loads(compare(a, b, "--frames", "1:1", "--json"))
         check_report(one_frame, [1], [1])
         cpu_rows = {row["metric"]: row for row in one_frame["metrics"]}
-        for key, values in zip(("wait_time", "cpu_commit_gap"), zip(a_cpu, b_cpu)):
+        for key, values in zip(("encoded_queue_waits", "cpu_commit_gap"), zip(a_cpu, b_cpu)):
             for side, value in zip(("a", "b"), values):
                 stats = cpu_rows[key][side]
                 assert stats["samples"] == 1 and all(isclose(stats[field], value)
@@ -114,13 +113,14 @@ def main():
         for event in a_events:
             if event["name"] == "process_name":
                 del event["args"]["cpu_timing"]
-        legacy.write_text(json.dumps([event for event in a_events if event.get("cat") not in ("cpu commit", "cpu wait")]))
+        legacy.write_text(json.dumps([event for event in a_events if event.get("cat") not in
+                                      ("cpu commit", "queue wait (encoded)")]))
         old_report = json.loads(compare(legacy, b, "--frames", "1:1", "--json"))
         for row in old_report["metrics"]:
-            if row["metric"] in ("wait_time", "cpu_commit_gap"):
+            if row["metric"] in ("encoded_queue_waits", "cpu_commit_gap"):
                 assert row["a"]["samples"] == 0 and row["a"]["total"] is row["ratio"] is None, row
         table = compare(a, b, "--frames", "1:1")
-        assert all(label in table for label in ("Frames: A=1, B=1", "Event wait entries", "Wait time (ms)",
+        assert all(label in table for label in ("Frames: A=1, B=1", "Event wait entries", "Encoded queue waits",
                                                  "CPU commit gaps (ms)", "n/a"))
         print(table, end="")
     print(f"{args.arch}: comparison checks passed")

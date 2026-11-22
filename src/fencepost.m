@@ -1296,7 +1296,7 @@ static void trace_cpu_submit(fp_trace_span span, const char *name, int wait, int
     size_t length = 0;
     FILE *f = open_memstream(&record, &length);
     if (f) {
-        if (wait) trace_slice(f, &span, "cpu wait", name);
+        if (wait) trace_slice(f, &span, "queue wait (encoded)", name);
         else {
             trace_header(f, 'i', span.tid, span.start, "cpu commit", name);
             fputs(",\"s\":\"t\"", f);

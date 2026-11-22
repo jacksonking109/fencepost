@@ -21,7 +21,7 @@ METRICS = (
     ("dispatches", "Dispatches", "count"),
     ("fence_waits", "Fence wait entries", "count"),
     ("event_waits", "Event wait entries", "count"),
-    ("wait_time", "Wait time", "ms"),
+    ("encoded_queue_waits", "Encoded queue waits", "count"),
     ("cpu_commit_gap", "CPU commit gaps", "ms"),
 )
 
@@ -85,7 +85,7 @@ def read_frames(events, window):
     first_commit_frame = {}
     commits = []
     cpu_commits = defaultdict(list)
-    cpu_waits = defaultdict(float)
+    encoded_queue_waits = Counter()
     cpu_timing = False
     for event in events:
         phase = event.get("ph")
@@ -97,8 +97,11 @@ def read_frames(events, window):
             cpu_commits[data["frame"]].append(event["ts"])
         elif phase != "X":
             continue
-        elif kind == "cpu wait":
-            cpu_waits[data["frame"]] += event["dur"]
+        elif kind == "queue wait (encoded)" or (
+            kind == "cpu wait" and event.get("name") in ("waitForEvent:value:", "waitForDrawable:")
+        ):
+            # Older traces mislabeled these Metal 4 queue methods as CPU waits.
+            encoded_queue_waits[data["frame"]] += 1
         elif kind == "frame" and "frame" in data:
             frames[data["frame"]] = event
         elif kind in ENCODERS and "frame" in data:
@@ -131,7 +134,7 @@ def read_frames(events, window):
         }
         if cpu_timing:
             timestamps = sorted(cpu_commits[frame])
-            row["wait_time"] = cpu_waits[frame] / 1000
+            row["encoded_queue_waits"] = encoded_queue_waits[frame]
             row["cpu_commit_gap"] = [(b - a) / 1000 for a, b in zip(timestamps, timestamps[1:])]
         values[frame] = row
         records = encoders[frame]
