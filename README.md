@@ -130,6 +130,29 @@ Set `FENCEPOST_TRACE_GPU=0` to disable per-encoder sampling and keep command buf
 The trace is flushed with running summaries and on exit. Perfetto can read the complete records in a file whose
 process stopped before writing the closing bracket.
 
+### Compare two traces
+
+```sh
+python3 -I tools/fencepost-compare.py A.json B.json --frames 120:240
+python3 -I tools/fencepost-compare.py A.json B.json --json
+```
+
+`--frames N:M` selects recorded frame numbers inclusively in both traces. Omit it to include all recorded frames.
+The table shows the median, nearest-rank p90 and maximum of the frame values, plus each trace's total and the ratio
+of B's total to A's. Rows with the largest fold change come first in either direction. Missing measurements and
+ratios with a zero baseline display as `n/a` (`null` in JSON). JSON also includes the selected frame numbers and the
+sample count for each metric. A total requires a value for every selected frame.
+
+| Metric | Trace source |
+| --- | --- |
+| Frame time | Duration of the `frame` slice on the Frames track, converted from microseconds to milliseconds. |
+| GPU time | Union of GPU-timed `command buffer` slices assigned to the frame by their first recorded encoder. Overlap across queues counts once. Untimed submissions and slices without a matching encoder are excluded, so this measures recorded submission time. A Metal 4 batch has one timing span. |
+| Command buffers | Distinct `cb` IDs on Metal 3 encoder slices or `logical_cb` IDs within each Metal 4 batch, assigned to the first recorded frame for that buffer. Encoderless command buffers lack a frame join in these traces. |
+| Render, compute and blit encoders | Counts of the corresponding encoder slices using `args.frame`. Counts are unavailable when the number of encoder records disagrees with the frame's encoder total. |
+| Draws and dispatches | Optional `args.draws` on render encoder slices and `args.dispatches` on compute encoder slices. The built-in writer currently emits neither, so those rows appear only when supplied by a trace. |
+| Fence and event wait entries | Lengths of the encoder's `fence_waits` and `event_waits` arrays. Metal 4 fence waits come from `fence wait` entries in `mtl4_sync`. An active event wait can appear on multiple encoders. Each recorded entry contributes to the count. |
+| Wait time and CPU commit gaps | Currently unavailable. Fence and event arrows show dependencies and the CPU encode slices time encoder creation through end of encoding. The trace has no wait durations or CPU commit timestamps. |
+
 ## Metal 4
 
 On macOS 26 and later with a Metal 4 device, fencepost records queues, command buffers, render and compute
@@ -481,6 +504,9 @@ for slice in arm64 x86_64; do
     python3 -I tests/safety_check.py "$slice"
 done
 ```
+
+On a Metal 4 device, run `python3 -I tests/compare_check.py arm64` to compare the `mtl4frames` default and
+`--many-waits` traces. The checker also accepts `x86_64` for Rosetta.
 
 Run the Metal 4 checks and benchmarks:
 
