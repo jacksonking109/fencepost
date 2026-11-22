@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise GPU trace capture in one architecture without a GPU fault."""
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -42,6 +43,8 @@ def run_case(directory, arch, mode, *, enabled=True, min_free=0, frames=1, idle_
         knobs["CAPTURETEST_APP_TRACE"] = app_trace
     if mode == "teardown-file":
         knobs["CAPTURETEST_REQUEST_FILE"] = request
+    if mode == "mtl4-feedback-fallback":
+        knobs["FENCEPOST_TRACE"] = directory / "timeline.json"
     env = {key: value for key, value in os.environ.items()
            if key != "MTL_CAPTURE_ENABLED" and not key.startswith(("FENCEPOST_", "DYLD_"))}
     command = ["arch", "-" + arch]
@@ -107,6 +110,12 @@ def run_case(directory, arch, mode, *, enabled=True, min_free=0, frames=1, idle_
             if test.poll() is None:
                 test.kill()
                 test.wait(timeout=5)
+
+    if mode == "mtl4-feedback-fallback":
+        events = json.loads(knobs["FENCEPOST_TRACE"].read_text())
+        signaled, = [event for event in events if event.get("cat") == "cpu wait"
+                     and event["name"] == "waitUntilSignaledValue:timeoutMS:"]
+        assert signaled["args"]["timed_out"] is False and 0 <= signaled["dur"] < 5_000_000, signaled
 
     captures = list(directory.glob("capture-*.gputrace"))
     if mode == "app-capture":
@@ -195,6 +204,18 @@ def check_cli(directory, arch):
     assert request.read_bytes() == b"cli\n" and not timeline.exists()
 
 
+def check_wait_timeout(directory, arch):
+    trace = directory / "cpu-wait-timeout.json"
+    env = {key: value for key, value in os.environ.items()
+           if key != "MTL_CAPTURE_ENABLED" and not key.startswith(("FENCEPOST_", "DYLD_"))}
+    subprocess.run(["arch", f"-{arch}", "-e", f"DYLD_INSERT_LIBRARIES={ROOT / 'out/libfencepost.dylib'}",
+                    "-e", f"FENCEPOST_TRACE={trace}", ROOT / "out/capturetest", "cpu-wait-timeout"],
+                   env=env, check=True, timeout=5)
+    timeout, = [event for event in json.loads(trace.read_text()) if event.get("cat") == "cpu wait"]
+    assert timeout["name"] == "waitUntilSignaledValue:timeoutMS:" and timeout["args"]["timed_out"] is True, timeout
+    assert timeout["args"]["frame"] == 1 and 10_000 <= timeout["dur"] < 1_000_000, timeout
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=["arm64", "x86_64"])
@@ -232,6 +253,7 @@ def main():
         else:
             print(f"{args.arch}: skipped foreign-owned request case (no readable foreign fixture)", flush=True)
         root = Path(scratch).resolve()
+        check_wait_timeout(root, args.arch)
         if args.metal != "4":
             run_cases(root, args.arch, cases, 1)
             check_cli(root, args.arch)

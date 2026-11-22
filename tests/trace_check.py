@@ -8,6 +8,7 @@ from pathlib import Path
 
 
 ENCODERS = {"blit", "compute", "render", "machine learning"}
+CPU_WAIT_SELECTORS = {"waitUntilCompleted", "waitUntilScheduled", "waitUntilSignaledValue:timeoutMS:", "nextDrawable"}
 FLOW_CATEGORIES = {"fence", "event", "completed", "race", "order"}
 MARKER_PREFIXES = {
     "RACE ": "race",
@@ -276,9 +277,27 @@ def check_trace(events, args):
     if not summary["dropped"]:
         assert not missing
 
+    waits = [event for event in events if event.get("cat") == "cpu wait"]
+    for event in waits:
+        selector = event["name"]
+        data = event["args"]
+        assert event["ph"] == "X" and event["ts"] >= 0 and event["dur"] >= 0, event
+        assert track_names[event["tid"]].startswith("CPU submit ") and data["frame"] >= 1, event
+        assert selector in CPU_WAIT_SELECTORS, event
+        if selector == "waitUntilSignaledValue:timeoutMS:":
+            assert type(data["timed_out"]) is bool, event
+        else:
+            assert "timed_out" not in data, event
+        if selector in ("waitUntilCompleted", "waitUntilScheduled"):
+            assert data["metal"] == 3, event
+    for selector in args.cpu_wait:
+        matching = [event for event in waits if event["name"] == selector]
+        assert matching and all(event["dur"] < 5_000_000 for event in matching), (selector, matching)
+        if selector == "waitUntilCompleted":
+            assert any(event["dur"] > 0 for event in matching), matching
     if args.frames:
         first, last = args.frames
-        assert all(first <= event["args"]["frame"] <= last for event in (*encoders.values(), *frames))
+        assert all(first <= event["args"]["frame"] <= last for event in (*encoders.values(), *frames, *waits))
     if args.dump:
         assert args.trace.read_text().rstrip().endswith("]")
         triggers = [e for e in events if e["name"].startswith("TRIGGER ")]
@@ -318,6 +337,8 @@ def main():
     parser.add_argument("--shape", action="store_true", help="check tracetest's exact encoders, flows and marker")
     parser.add_argument("--frames", metavar="A:B", help="expect only this inclusive capture range")
     parser.add_argument("--cpu-only", action="store_true", help="expect no sampled GPU encoder times")
+    parser.add_argument("--cpu-wait", action="append", default=[], choices=sorted(CPU_WAIT_SELECTORS),
+                        help="require at least one well-formed CPU wait for this selector (repeatable)")
     parser.add_argument("--mtl4-timing", choices=("ordered", "overlap", "render", "race", "disabled", "overflow"),
                         help="check a Metal 4 timing case")
     parser.add_argument("--dump", action="store_true", help="check a standalone triggered capture")

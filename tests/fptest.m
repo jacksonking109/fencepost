@@ -224,7 +224,9 @@ int main(void)
 
         /* a command buffer that completed before the next was committed orders them */
         t = tex(1, 1);
-        a = newcb(q1, 0); rclear(a, t, nil, 0, nil, 0); [a commit]; [a waitUntilCompleted];
+        a = newcb(q1, 0); rclear(a, t, nil, 0, nil, 0); [a commit];
+        [a waitUntilScheduled];
+        [a waitUntilCompleted];
         usleep(50000);   /* let the completed handlers run */
         b = newcb(q1, 0); cuse(b, t, RD, nil, nil); [b commit]; [b waitUntilCompleted];
         check("completed before commit: ordered", 0, 0);

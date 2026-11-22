@@ -366,6 +366,7 @@ int main(int argc, char **argv)
         int idle = !strcmp(mode, "idle"), slow = !strcmp(mode, "slow-frame");
         int hardLimit = !strcmp(mode, "hard-limit");
         int mtl4 = !strncmp(mode, "mtl4-", 5);
+        int cpuWaitTimeout = !strcmp(mode, "cpu-wait-timeout");
         if (!strcmp(mode, "mtl4-end-race")) gate.mode = GATE_RACE;
         if (!strcmp(mode, "mtl4-reentrant-end")) gate.mode = GATE_REENTRANT;
         if (!strcmp(mode, "mtl4-reentrant-recording-end")) gate.mode = GATE_REENTRANT_RECORDING;
@@ -377,12 +378,16 @@ int main(int argc, char **argv)
         if (!strcmp(mode, "teardown-file")) gate.mode = GATE_TEARDOWN_FILE;
         BOOL teardown = gate.mode == GATE_TEARDOWN || gate.mode == GATE_TEARDOWN_FILE;
         if (!mtl4 && !file && !emptyFile && !wrongPid && !noFrame && !api && !exitActive && !appCapture &&
-            !multi && !idle && !slow && !hardLimit && !teardown) return 2;
+            !multi && !idle && !slow && !hardLimit && !teardown && !cpuWaitTimeout) return 2;
 
         void (*frame)(id) = dlsym(RTLD_DEFAULT, "fencepost_frame");
         void (*capture)(const char *) = dlsym(RTLD_DEFAULT, "fencepost_capture");
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device || !frame || !capture) return 2;
+        if (cpuWaitTimeout) {
+            id<MTLSharedEvent> event = [[device newSharedEvent] autorelease];
+            return event && ![event waitUntilSignaledValue:1 timeoutMS:25] ? 0 : 3;
+        }
         if (gate.mode != GATE_NONE) {
             void (*set_hook)(int (*)(const char *)) = dlsym(RTLD_DEFAULT, "fencepost_test_capture_hook");
             if (!set_hook) return 2;
