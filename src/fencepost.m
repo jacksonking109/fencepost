@@ -130,6 +130,8 @@ typedef struct {
     int slot;
 } fp_deferred_att;
 
+enum { FP_DRAW, FP_DISPATCH, FP_INDIRECT, FP_ICB, FP_WORK_COUNT };
+
 struct fp_queue;
 typedef struct fp_node {
     uint64_t uid, aseq;             /* aseq: analysis order, 0 = not analysed yet */
@@ -162,6 +164,7 @@ typedef struct fp_node {
     id mtl4_pipeline;               /* FP4PipelineTable of the bound pipeline, nil = access unknown */
     void *mtl4_pipeline_object;     /* the bound pipeline itself, compared only */
     uint32_t mtl4_pipeline_serial;
+    uint64_t trace_work[FP_WORK_COUNT];
 } fp_node;
 
 typedef struct { uint8_t type; uint64_t uid; void *ev; uint64_t val; } fp_item;   /* 0 encoder, 1 signal, 2 wait, 3 barrier, 4 frame end */
@@ -717,6 +720,13 @@ typedef struct fp_trace_device {
     struct fp_trace_device *next;
 } fp_trace_device;
 
+enum { FP_COLOR_ATTACHMENTS = 8, FP_DEPTH_ATTACHMENT = 8, FP_STENCIL_ATTACHMENT = 9, FP_PASS_ATTACHMENTS = 10 };
+typedef struct {
+    uint64_t texture, resolve_texture;
+    MTLLoadAction load;
+    MTLStoreAction store;
+} fp_trace_attachment;
+
 typedef struct fp_trace_encoder {
     fp_trace_span span;            /* also the value in g_trace_nodes */
     struct fp_trace_encoder *next;
@@ -727,7 +737,8 @@ typedef struct fp_trace_encoder {
     char label[64], mtl4_cb_label[48];
     char *args;
     fp_evwait *waits;
-    int nwaits;
+    int nwaits, attachments_dropped;
+    fp_trace_attachment *attachments;
 } fp_trace_encoder;
 
 @interface FPTraceOwner : NSObject {
@@ -1195,7 +1206,7 @@ static void trace_start(void)
     trace_header(f, 'M', 0, 0, NULL, "process_name");
     fputs(",\"ts\":0.000,\"args\":{\"name\":", f);
     trace_string(f, [[NSProcessInfo processInfo] processName].UTF8String);
-    fputs(",\"cpu_timing\":true,\"cpu_waits\":true}}", f);
+    fputs(",\"cpu_timing\":true,\"cpu_waits\":true,\"encoder_work\":true}}", f);
     trace_write(TRACE_METADATA, f, &record, &length, 1);
 }
 
@@ -1729,7 +1740,7 @@ static void trace_discard_encoder(fp_trace_encoder *e)
     if (e->uid) CFDictionaryRemoveValue(g_trace_nodes, TRACE_KEY(e->uid));
     trace_ready(&e->span);
     trace_release_sample(e);
-    free(e->args); free(e->waits); free(e);
+    free(e->args); free(e->waits); free(e->attachments); free(e);
 }
 
 static void trace_free_cb(fp_trace_cb *c)
@@ -1818,6 +1829,7 @@ static void trace_mtl4_stamp(id enc, fp_trace_encoder *e, int end)
 static void trace_encoder_register(fp_trace_encoder *e, fp_node *n)
 {
     e->uid = n->uid; e->kind = n->kind;
+    memset(n->trace_work, 0, sizeof n->trace_work);
     CFDictionarySetValue(g_trace_nodes, TRACE_KEY(e->uid), &e->span);
 }
 
@@ -1949,6 +1961,7 @@ done:
         if (chunk) chunk->outstanding--;
         trace_archive(e->uid, &e->span);
         trace_release_cb(e->cb);
+        free(e->attachments);
         free(e);
     }
 }
@@ -1978,6 +1991,28 @@ static const char *trace_stage(const fp_node *n, int stage, const char *nonrende
     return n->kind == FPK_RENDER ? (stage ? "fragment" : "vertex") : nonrender;
 }
 
+static void trace_encoder_work(FILE *f, const fp_node *n, const fp_trace_encoder *e)
+{
+    if (n->kind != FPK_RENDER && n->kind != FPK_COMPUTE) return;
+    fprintf(f, ",\"draws\":%llu,\"dispatches\":%llu,\"indirect_calls\":%llu,\"icb_executes\":%llu",
+            TRACE_U64(n->trace_work[FP_DRAW]), TRACE_U64(n->trace_work[FP_DISPATCH]),
+            TRACE_U64(n->trace_work[FP_INDIRECT]), TRACE_U64(n->trace_work[FP_ICB]));
+    if (n->kind != FPK_RENDER || e->attachments_dropped) return;
+    fputs(",\"attachments\":[", f);
+    int count = 0;
+    for (int slot = 0; e->attachments && slot < FP_PASS_ATTACHMENTS; slot++) {
+        const fp_trace_attachment *a = &e->attachments[slot];
+        if (!a->texture) continue;
+        MTLLoadAction load = n->mtl4_render_options & FP4_RESUMING ? MTLLoadActionDontCare : a->load;
+        MTLStoreAction store = n->mtl4_render_options & FP4_SUSPENDING ? MTLStoreActionDontCare : a->store;
+        fprintf(f, "%s{\"slot\":%d,\"texture\":%llu,\"load_action\":%lu,\"store_action\":%lu",
+                count++ ? "," : "", slot, TRACE_U64(a->texture), (unsigned long)load, (unsigned long)store);
+        if (a->resolve_texture) fprintf(f, ",\"resolve_texture\":%llu", TRACE_U64(a->resolve_texture));
+        fputc('}', f);
+    }
+    fputc(']', f);
+}
+
 static void trace_analyse(const fp_node *n)
 {
     if (n->kind == FPK_SIGNAL) return;
@@ -2000,6 +2035,7 @@ static void trace_analyse(const fp_node *n)
             "\"after_declared_barrier\":%s", TRACE_U64(n->uid),
             TRACE_U64(e->cb->mtl4 ? e->cb->uid : n->cb_uid), e->cb->queue,
             TRACE_U64(n->frame + 1), n->depth, n->nacc, n->req_mark ? "true" : "false");
+    trace_encoder_work(f, n, e);
     if (e->cb->mtl4) {
         fprintf(f, ",\"logical_cb\":%llu,\"mtl4_sync\":[", TRACE_U64(n->cb_uid));
         for (int i = 0; i < n->mtl4_nsync; i++) {
@@ -4267,10 +4303,16 @@ static void fp4_sample_table(fp_node *n, FP4ArgumentState *state, unsigned stage
     os_unfair_lock_unlock(&state->lock);
 }
 
-static void fp4_capture_tables(id encoder, unsigned stages)
+static inline void trace_count_work(fp_node *n, int command)
+{
+    if (g_trace_enabled && n) n->trace_work[command]++;
+}
+
+static void fp4_capture_tables(id encoder, unsigned stages, int command)
 {
     fp_node *n = cur_node(encoder);
     if (!n || !n->mtl4) return;
+    trace_count_work(n, command);
     if (!n->mtl4_drawn && n->kind == FPK_RENDER) fp4_note_attachment_loads(n);
     n->mtl4_drawn = 1;
     if (n->kind == FPK_RENDER) n->mtl4_draw_epoch = n->mtl4_epoch;   /* the last draw, not sync work */
@@ -4419,11 +4461,39 @@ static void record_attachment(fp_node *n, id<MTLTexture> t, MTLRenderPassAttachm
         acc_tex(n, d.resolveTexture, d.resolveLevel, 1, (uint32_t)d.resolveSlice, 1, FP_WR, 1, 1, VIA_RESOLVE);
 }
 
-static void att(fp_node *n, int slot, MTLRenderPassAttachmentDescriptor *d, NSUInteger layers)
+static uint64_t trace_texture_id(id<MTLTexture> texture)
+{
+    static char key;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static uint64_t last_id;
+    if (!texture) return 0;
+    NSNumber *identifier = objc_getAssociatedObject(texture, &key);
+    if (!identifier) {
+        os_unfair_lock_lock(&lock);
+        identifier = objc_getAssociatedObject(texture, &key);
+        if (!identifier) {
+            identifier = @(++last_id);
+            objc_setAssociatedObject(texture, &key, identifier, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        os_unfair_lock_unlock(&lock);
+    }
+    return identifier.unsignedLongLongValue;
+}
+
+static void att(fp_node *n, fp_trace_encoder *trace, int slot, MTLRenderPassAttachmentDescriptor *d, NSUInteger layers)
 {
     id<MTLTexture> t = d.texture;
     if (!t) return;
     MTLStoreAction sa = d.storeAction;
+    if (trace && !trace->attachments_dropped) {
+        if (!trace->attachments)
+            trace->attachments = calloc(FP_PASS_ATTACHMENTS, sizeof *trace->attachments);
+        if (trace->attachments)
+            trace->attachments[slot] = (fp_trace_attachment){
+                trace_texture_id(t), trace_texture_id(d.resolveTexture), d.loadAction, sa
+            };
+        else trace->attachments_dropped = 1;
+    }
     if (n->mtl4) n->mtl4_has_attachment = 1;
     if (!n->mtl4 && sa == MTLStoreActionUnknown) {
         /* Metal 3 finalizes Unknown with set*StoreAction: before endEncoding. */
@@ -4436,6 +4506,12 @@ static void store_action(id enc, int slot, MTLStoreAction sa)   /* a deferred st
 {
     fp_node *n = cur_node(enc);
     if (!n) return;
+    if (g_trace_enabled) {
+        pthread_mutex_lock(&g_lock);
+        fp_trace_encoder *trace = trace_live_encoder(n->uid);
+        if (trace && trace->attachments) trace->attachments[slot].store = sa;
+        pthread_mutex_unlock(&g_lock);
+    }
     for (int i = 0; i < n->ndeferred_att; i++)
         if (n->deferred_att[i].slot == slot) n->deferred_att[i].action = sa;
 }
@@ -4478,6 +4554,9 @@ enum {
     H_C4_COMPUTE_A, H_C4_COMPUTE_LINK_A, H_C4_RENDER_A, H_C4_RENDER_LINK_A, H_C4_SPECIALIZE_A,
     H_C4_REFLECTION,
     H_CB_WAIT_COMPLETED, H_CB_WAIT_SCHEDULED, H_EV_WAIT_SIGNALED, H_DEV_NEWSEV_HANDLE, H_LAYER_NEXT_DRAWABLE,
+    H_T_DRAW, H_T_DRAW_I, H_T_DRAW_B, H_T_MESH_GROUPS, H_T_MESH, H_T_TILE,
+    H_T_PATCH, H_T_PATCH_IND, H_T_INDEXED_PATCH, H_T_INDEXED_PATCH_IND,
+    H_T_DISPATCH, H_T_DISPATCH_GROUPS, H_T_ICB, H_T_ICB_IND, H_T_4_ICB_IND,
     H_COUNT
 };
 
@@ -5347,9 +5426,9 @@ static id h_cb_renc(id self, SEL _cmd, MTLRenderPassDescriptor *d)
     fp_node *n = on_encoder(self, enc, FPK_RENDER, trace);
     if (n && d) {
         NSUInteger layers = d.renderTargetArrayLength;
-        for (int i = 0; i < 8; i++) att(n, i, d.colorAttachments[i], layers);
-        att(n, 8, d.depthAttachment, layers);
-        att(n, 9, d.stencilAttachment, layers);
+        for (int i = 0; i < FP_COLOR_ATTACHMENTS; i++) att(n, trace, i, d.colorAttachments[i], layers);
+        att(n, trace, FP_DEPTH_ATTACHMENT, d.depthAttachment, layers);
+        att(n, trace, FP_STENCIL_ATTACHMENT, d.stencilAttachment, layers);
         if (d.visibilityResultBuffer) acc_buf(n, d.visibilityResultBuffer, 0, UINT64_MAX, FP_WR, 1, 1, VIA_VISIBILITY);
     }
     return enc;
@@ -5551,13 +5630,13 @@ static void h_mtl4_end(id self, SEL _cmd)
 }
 
 API_AVAILABLE(macos(26.0))
-static void fp4_render_attachments(fp_node *n, MTL4RenderPassDescriptor *desc)
+static void fp4_render_attachments(fp_node *n, fp_trace_encoder *trace, MTL4RenderPassDescriptor *desc)
 {
     if (!n || !desc) return;
     NSUInteger layers = desc.renderTargetArrayLength;
-    for (int i = 0; i < 8; i++) att(n, i, desc.colorAttachments[i], layers);
-    att(n, 8, desc.depthAttachment, layers);
-    att(n, 9, desc.stencilAttachment, layers);
+    for (int i = 0; i < FP_COLOR_ATTACHMENTS; i++) att(n, trace, i, desc.colorAttachments[i], layers);
+    att(n, trace, FP_DEPTH_ATTACHMENT, desc.depthAttachment, layers);
+    att(n, trace, FP_STENCIL_ATTACHMENT, desc.stencilAttachment, layers);
 }
 
 API_AVAILABLE(macos(26.0))
@@ -5576,7 +5655,7 @@ static id h_mtl4_render(id self, SEL _cmd, id desc)
     if (OUTER) {
         if (@available(macOS 26.0, *)) {
             fp_node *n = on_encoder_kind(self, enc, FPK_RENDER, trace, 1);
-            fp4_render_attachments(n, desc);
+            fp4_render_attachments(n, trace, desc);
             trace_mtl4_begin_encoder(enc, n, trace);
         }
     }
@@ -5595,7 +5674,7 @@ static id h_mtl4_render_opts(id self, SEL _cmd, id desc, NSUInteger options)
             if (n) {
                 if (options & MTL4RenderEncoderOptionSuspending) n->mtl4_render_options |= FP4_SUSPENDING;
                 if (options & MTL4RenderEncoderOptionResuming) n->mtl4_render_options |= FP4_RESUMING;
-                fp4_render_attachments(n, desc);
+                fp4_render_attachments(n, trace, desc);
             }
             if (options == MTL4RenderEncoderOptionNone) trace_mtl4_begin_encoder(enc, n, trace);
         }
@@ -6125,14 +6204,21 @@ static void h_mtl4_accel_build(id self, SEL _cmd, id accel, id descriptor, MTL4B
 
 static void h_mtl4_draw(id self, SEL _cmd, NSUInteger primitive, NSUInteger start, NSUInteger count)
 {
-    fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT));
+    if (!g_trace_enabled) {
+        fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT), FP_DRAW);
+        FP4_ORIG(H_4_DRAW, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger))(self, _cmd, primitive, start, count);
+        return;
+    }
+    ENTER;
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT), FP_DRAW);
     FP4_ORIG(H_4_DRAW, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger))(self, _cmd, primitive, start, count);
+    LEAVE;
 }
 
 static void h_mtl4_draw_i(id self, SEL _cmd, NSUInteger primitive, NSUInteger start, NSUInteger count, NSUInteger instances)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT), FP_DRAW);
     FP4_ORIG(H_4_DRAW_I, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, NSUInteger))(self, _cmd, primitive, start, count, instances);
     LEAVE;
 }
@@ -6140,7 +6226,7 @@ static void h_mtl4_draw_i(id self, SEL _cmd, NSUInteger primitive, NSUInteger st
 static void h_mtl4_draw_b(id self, SEL _cmd, NSUInteger primitive, NSUInteger start, NSUInteger count, NSUInteger instances, NSUInteger base)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT), FP_DRAW);
     FP4_ORIG(H_4_DRAW_B, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, NSUInteger, NSUInteger))(self, _cmd, primitive, start, count, instances, base);
     LEAVE;
 }
@@ -6148,7 +6234,7 @@ static void h_mtl4_draw_b(id self, SEL _cmd, NSUInteger primitive, NSUInteger st
 static void h_mtl4_draw_idx(id self, SEL _cmd, NSUInteger primitive, NSUInteger count, NSUInteger index_type, uint64_t index_address, NSUInteger index_bytes)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT), FP_DRAW);
     if (OUTER) fp4_index_access(self, index_address, index_bytes);
     FP4_ORIG(H_4_DRAW_IDX, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, uint64_t, NSUInteger))(self, _cmd, primitive, count, index_type, index_address, index_bytes);
     LEAVE;
@@ -6157,7 +6243,7 @@ static void h_mtl4_draw_idx(id self, SEL _cmd, NSUInteger primitive, NSUInteger 
 static void h_mtl4_draw_idx_i(id self, SEL _cmd, NSUInteger primitive, NSUInteger count, NSUInteger index_type, uint64_t index_address, NSUInteger index_bytes, NSUInteger instances)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT), FP_DRAW);
     if (OUTER) fp4_index_access(self, index_address, index_bytes);
     FP4_ORIG(H_4_DRAW_IDX_I, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, uint64_t, NSUInteger, NSUInteger))(self, _cmd, primitive, count, index_type, index_address, index_bytes, instances);
     LEAVE;
@@ -6166,7 +6252,7 @@ static void h_mtl4_draw_idx_i(id self, SEL _cmd, NSUInteger primitive, NSUIntege
 static void h_mtl4_draw_idx_b(id self, SEL _cmd, NSUInteger primitive, NSUInteger count, NSUInteger index_type, uint64_t index_address, NSUInteger index_bytes, NSUInteger instances, NSInteger base_vertex, NSUInteger base_instance)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT), FP_DRAW);
     if (OUTER) fp4_index_access(self, index_address, index_bytes);
     FP4_ORIG(H_4_DRAW_IDX_B, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, uint64_t, NSUInteger, NSUInteger, NSInteger, NSUInteger))(self, _cmd, primitive, count, index_type, index_address, index_bytes, instances, base_vertex, base_instance);
     LEAVE;
@@ -6175,7 +6261,7 @@ static void h_mtl4_draw_idx_b(id self, SEL _cmd, NSUInteger primitive, NSUIntege
 static void h_mtl4_draw_ind(id self, SEL _cmd, NSUInteger primitive, uint64_t indirect)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT), FP_INDIRECT);
     FP4_ORIG(H_4_DRAW_IND, void (*)(id, SEL, NSUInteger, uint64_t))(self, _cmd, primitive, indirect);
     LEAVE;
 }
@@ -6183,7 +6269,7 @@ static void h_mtl4_draw_ind(id self, SEL _cmd, NSUInteger primitive, uint64_t in
 static void h_mtl4_draw_idx_ind(id self, SEL _cmd, NSUInteger primitive, NSUInteger index_type, uint64_t index_address, NSUInteger index_bytes, uint64_t indirect)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_VERTEX) | FP4_STAGE(FP4_FRAGMENT), FP_INDIRECT);
     if (OUTER) fp4_index_access(self, index_address, index_bytes);
     FP4_ORIG(H_4_DRAW_IDX_IND, void (*)(id, SEL, NSUInteger, NSUInteger, uint64_t, NSUInteger, uint64_t))(self, _cmd, primitive, index_type, index_address, index_bytes, indirect);
     LEAVE;
@@ -6192,7 +6278,7 @@ static void h_mtl4_draw_idx_ind(id self, SEL _cmd, NSUInteger primitive, NSUInte
 static void h_mtl4_draw_mesh_groups(id self, SEL _cmd, MTLSize grid, MTLSize object, MTLSize mesh)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, (FP4_STAGE(FP4_OBJECT) | FP4_STAGE(FP4_MESH) | FP4_STAGE(FP4_FRAGMENT)));
+    if (OUTER) fp4_capture_tables(self, (FP4_STAGE(FP4_OBJECT) | FP4_STAGE(FP4_MESH) | FP4_STAGE(FP4_FRAGMENT)), FP_DRAW);
     FP4_ORIG(H_4_DRAW_MESH_GROUPS, void (*)(id, SEL, MTLSize, MTLSize, MTLSize))(self, _cmd, grid, object, mesh);
     LEAVE;
 }
@@ -6200,7 +6286,7 @@ static void h_mtl4_draw_mesh_groups(id self, SEL _cmd, MTLSize grid, MTLSize obj
 static void h_mtl4_draw_mesh(id self, SEL _cmd, MTLSize grid, MTLSize object, MTLSize mesh)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, (FP4_STAGE(FP4_OBJECT) | FP4_STAGE(FP4_MESH) | FP4_STAGE(FP4_FRAGMENT)));
+    if (OUTER) fp4_capture_tables(self, (FP4_STAGE(FP4_OBJECT) | FP4_STAGE(FP4_MESH) | FP4_STAGE(FP4_FRAGMENT)), FP_DRAW);
     FP4_ORIG(H_4_DRAW_MESH, void (*)(id, SEL, MTLSize, MTLSize, MTLSize))(self, _cmd, grid, object, mesh);
     LEAVE;
 }
@@ -6208,7 +6294,7 @@ static void h_mtl4_draw_mesh(id self, SEL _cmd, MTLSize grid, MTLSize object, MT
 static void h_mtl4_draw_mesh_ind(id self, SEL _cmd, uint64_t indirect, MTLSize object, MTLSize mesh)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, (FP4_STAGE(FP4_OBJECT) | FP4_STAGE(FP4_MESH) | FP4_STAGE(FP4_FRAGMENT)));
+    if (OUTER) fp4_capture_tables(self, (FP4_STAGE(FP4_OBJECT) | FP4_STAGE(FP4_MESH) | FP4_STAGE(FP4_FRAGMENT)), FP_INDIRECT);
     FP4_ORIG(H_4_DRAW_MESH_IND, void (*)(id, SEL, uint64_t, MTLSize, MTLSize))(self, _cmd, indirect, object, mesh);
     LEAVE;
 }
@@ -6216,7 +6302,7 @@ static void h_mtl4_draw_mesh_ind(id self, SEL _cmd, uint64_t indirect, MTLSize o
 static void h_mtl4_draw_tile(id self, SEL _cmd, MTLSize threads)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_TILE));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_TILE), FP_DISPATCH);
     FP4_ORIG(H_4_DRAW_TILE, void (*)(id, SEL, MTLSize))(self, _cmd, threads);
     LEAVE;
 }
@@ -6224,7 +6310,7 @@ static void h_mtl4_draw_tile(id self, SEL _cmd, MTLSize threads)
 static void h_mtl4_dispatch(id self, SEL _cmd, MTLSize grid, MTLSize threads)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_DISPATCH));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_DISPATCH), FP_DISPATCH);
     FP4_ORIG(H_4_DISPATCH, void (*)(id, SEL, MTLSize, MTLSize))(self, _cmd, grid, threads);
     LEAVE;
 }
@@ -6232,7 +6318,7 @@ static void h_mtl4_dispatch(id self, SEL _cmd, MTLSize grid, MTLSize threads)
 static void h_mtl4_dispatch_groups(id self, SEL _cmd, MTLSize grid, MTLSize threads)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_DISPATCH));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_DISPATCH), FP_DISPATCH);
     FP4_ORIG(H_4_DISPATCH_GROUPS, void (*)(id, SEL, MTLSize, MTLSize))(self, _cmd, grid, threads);
     LEAVE;
 }
@@ -6240,7 +6326,7 @@ static void h_mtl4_dispatch_groups(id self, SEL _cmd, MTLSize grid, MTLSize thre
 static void h_mtl4_dispatch_ind(id self, SEL _cmd, uint64_t indirect)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_DISPATCH));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_DISPATCH), FP_INDIRECT);
     FP4_ORIG(H_4_DISPATCH_IND, void (*)(id, SEL, uint64_t))(self, _cmd, indirect);
     LEAVE;
 }
@@ -6248,7 +6334,7 @@ static void h_mtl4_dispatch_ind(id self, SEL _cmd, uint64_t indirect)
 static void h_mtl4_dispatch_groups_ind(id self, SEL _cmd, uint64_t indirect, MTLSize threads)
 {
     ENTER;
-    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_DISPATCH));
+    if (OUTER) fp4_capture_tables(self, FP4_STAGE(FP4_DISPATCH), FP_INDIRECT);
     FP4_ORIG(H_4_DISPATCH_GROUPS_IND, void (*)(id, SEL, uint64_t, MTLSize))(self, _cmd, indirect, threads);
     LEAVE;
 }
@@ -7423,55 +7509,69 @@ static void h_r_fbufs(id self, SEL _cmd, const id *b, const NSUInteger *off, NSR
     if (OUTER) for (NSUInteger i = 0; i < r.length; i++) bind_buf(self, b[i], off ? off[i] : 0, 1);
 }
 
-/* index and indirect buffers are read by the vertex stage */
+/* Index and indirect buffers are read by the vertex stage. */
+static void r_indexed_draw(id enc, NSUInteger count, NSUInteger type, id buffer, NSUInteger offset)
+{
+    fp_node *n = cur_node(enc);
+    trace_count_work(n, FP_DRAW);
+    acc_buf(n, buffer, offset, offset + count * (type == MTLIndexTypeUInt16 ? 2 : 4), FP_RD, 0, 0, VIA_INDEX);
+}
+
 static void h_r_didx(id self, SEL _cmd, NSUInteger p, NSUInteger cnt, NSUInteger it, id ib, NSUInteger off)
 {
     ENTER; ORIG(H_R_DIDX, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger))(self, _cmd, p, cnt, it, ib, off); LEAVE;
-    if (OUTER) acc_buf(cur_node(self), ib, off, off + cnt * (it == MTLIndexTypeUInt16 ? 2 : 4), FP_RD, 0, 0, VIA_INDEX);
+    if (OUTER) r_indexed_draw(self, cnt, it, ib, off);
 }
 static void h_r_didx_i(id self, SEL _cmd, NSUInteger p, NSUInteger cnt, NSUInteger it, id ib, NSUInteger off, NSUInteger inst)
 {
     ENTER; ORIG(H_R_DIDX_I, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, NSUInteger))(self, _cmd, p, cnt, it, ib, off, inst); LEAVE;
-    if (OUTER) acc_buf(cur_node(self), ib, off, off + cnt * (it == MTLIndexTypeUInt16 ? 2 : 4), FP_RD, 0, 0, VIA_INDEX);
+    if (OUTER) r_indexed_draw(self, cnt, it, ib, off);
 }
 static void h_r_didx_ibb(id self, SEL _cmd, NSUInteger p, NSUInteger cnt, NSUInteger it, id ib, NSUInteger off, NSUInteger inst, NSInteger bv, NSUInteger bi)
 {
     ENTER; ORIG(H_R_DIDX_IBB, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, NSUInteger, NSInteger, NSUInteger))(self, _cmd, p, cnt, it, ib, off, inst, bv, bi); LEAVE;
-    if (OUTER) acc_buf(cur_node(self), ib, off, off + cnt * (it == MTLIndexTypeUInt16 ? 2 : 4), FP_RD, 0, 0, VIA_INDEX);
+    if (OUTER) r_indexed_draw(self, cnt, it, ib, off);
 }
 static void h_r_dind(id self, SEL _cmd, NSUInteger p, id ind, NSUInteger off)
 {
     ENTER; ORIG(H_R_DIND, void (*)(id, SEL, NSUInteger, id, NSUInteger))(self, _cmd, p, ind, off); LEAVE;
-    if (OUTER) acc_buf(cur_node(self), ind, off, off + 16, FP_RD, 0, 0, VIA_INDIRECT);
+    if (!OUTER) return;
+    fp_node *n = cur_node(self);
+    trace_count_work(n, FP_INDIRECT);
+    acc_buf(n, ind, off, off + 16, FP_RD, 0, 0, VIA_INDIRECT);
 }
 static void h_r_didxind(id self, SEL _cmd, NSUInteger p, NSUInteger it, id ib, NSUInteger ioff, id ind, NSUInteger off)
 {
     ENTER; ORIG(H_R_DIDXIND, void (*)(id, SEL, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))(self, _cmd, p, it, ib, ioff, ind, off); LEAVE;
     if (!OUTER) return;
     fp_node *n = cur_node(self);
+    trace_count_work(n, FP_INDIRECT);
     acc_buf(n, ib, ioff, UINT64_MAX, FP_RD, 0, 0, VIA_INDEX);
     acc_buf(n, ind, off, off + 20, FP_RD, 0, 0, VIA_INDIRECT);
 }
 static void h_r_meshind(id self, SEL _cmd, id ind, NSUInteger off, MTLSize a, MTLSize b)
 {
     ENTER; ORIG(H_R_MESHIND, void (*)(id, SEL, id, NSUInteger, MTLSize, MTLSize))(self, _cmd, ind, off, a, b); LEAVE;
-    if (OUTER) acc_buf(cur_node(self), ind, off, off + 12, FP_RD, 0, 0, VIA_INDIRECT);
+    if (!OUTER) return;
+    fp_node *n = cur_node(self);
+    trace_count_work(n, FP_INDIRECT);
+    acc_buf(n, ind, off, off + 12, FP_RD, 0, 0, VIA_INDIRECT);
 }
 
 static void h_r_csa(id self, SEL _cmd, MTLStoreAction sa, NSUInteger i)
 {
     ENTER; ORIG(H_R_CSA, void (*)(id, SEL, MTLStoreAction, NSUInteger))(self, _cmd, sa, i); LEAVE;
-    if (OUTER && i < 8) store_action(self, (int)i, sa);
+    if (OUTER && i < FP_COLOR_ATTACHMENTS) store_action(self, (int)i, sa);
 }
 static void h_r_dsa(id self, SEL _cmd, MTLStoreAction sa)
 {
     ENTER; ORIG(H_R_DSA, void (*)(id, SEL, MTLStoreAction))(self, _cmd, sa); LEAVE;
-    if (OUTER) store_action(self, 8, sa);
+    if (OUTER) store_action(self, FP_DEPTH_ATTACHMENT, sa);
 }
 static void h_r_ssa(id self, SEL _cmd, MTLStoreAction sa)
 {
     ENTER; ORIG(H_R_SSA, void (*)(id, SEL, MTLStoreAction))(self, _cmd, sa); LEAVE;
-    if (OUTER) store_action(self, 9, sa);
+    if (OUTER) store_action(self, FP_STENCIL_ATTACHMENT, sa);
 }
 
 /* compute bindings: reads. A kernel may write a texture or buffer bound directly, which we
@@ -7514,8 +7614,93 @@ static void h_c_bufs(id self, SEL _cmd, const id *b, const NSUInteger *off, NSRa
 static void h_c_dispind(id self, SEL _cmd, id ind, NSUInteger off, MTLSize tg)
 {
     ENTER; ORIG(H_C_DISPIND, void (*)(id, SEL, id, NSUInteger, MTLSize))(self, _cmd, ind, off, tg); LEAVE;
-    if (OUTER) acc_buf(cur_node(self), ind, off, off + 12, FP_RD, 0, 0, VIA_INDIRECT);
+    if (!OUTER) return;
+    fp_node *n = cur_node(self);
+    trace_count_work(n, FP_INDIRECT);
+    acc_buf(n, ind, off, off + 12, FP_RD, 0, 0, VIA_INDIRECT);
 }
+
+#define COUNT_TRACE_WORK(h, command, types, ...) do { \
+    ENTER; \
+    ORIG(h, void (*) types)(self, _cmd, __VA_ARGS__); \
+    LEAVE; \
+    if (OUTER) trace_count_work(cur_node(self), command); \
+} while (0)
+
+static void h_t_draw(id self, SEL _cmd, NSUInteger primitive, NSUInteger start, NSUInteger count)
+{
+    COUNT_TRACE_WORK(H_T_DRAW, FP_DRAW, (id, SEL, NSUInteger, NSUInteger, NSUInteger), primitive, start, count);
+}
+static void h_t_draw_i(id self, SEL _cmd, NSUInteger primitive, NSUInteger start, NSUInteger count, NSUInteger instances)
+{
+    COUNT_TRACE_WORK(H_T_DRAW_I, FP_DRAW, (id, SEL, NSUInteger, NSUInteger, NSUInteger, NSUInteger),
+                     primitive, start, count, instances);
+}
+static void h_t_draw_b(id self, SEL _cmd, NSUInteger primitive, NSUInteger start, NSUInteger count,
+                       NSUInteger instances, NSUInteger base)
+{
+    COUNT_TRACE_WORK(H_T_DRAW_B, FP_DRAW, (id, SEL, NSUInteger, NSUInteger, NSUInteger, NSUInteger, NSUInteger),
+                     primitive, start, count, instances, base);
+}
+static void h_t_mesh_groups(id self, SEL _cmd, MTLSize grid, MTLSize object, MTLSize mesh)
+{
+    COUNT_TRACE_WORK(H_T_MESH_GROUPS, FP_DRAW, (id, SEL, MTLSize, MTLSize, MTLSize), grid, object, mesh);
+}
+static void h_t_mesh(id self, SEL _cmd, MTLSize grid, MTLSize object, MTLSize mesh)
+{
+    COUNT_TRACE_WORK(H_T_MESH, FP_DRAW, (id, SEL, MTLSize, MTLSize, MTLSize), grid, object, mesh);
+}
+static void h_t_tile(id self, SEL _cmd, MTLSize threads)
+{
+    COUNT_TRACE_WORK(H_T_TILE, FP_DISPATCH, (id, SEL, MTLSize), threads);
+}
+static void h_t_patch(id self, SEL _cmd, NSUInteger points, NSUInteger start, NSUInteger count,
+                      id patch, NSUInteger patch_offset, NSUInteger instances, NSUInteger base)
+{
+    COUNT_TRACE_WORK(H_T_PATCH, FP_DRAW, (id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, NSUInteger, NSUInteger),
+                     points, start, count, patch, patch_offset, instances, base);
+}
+static void h_t_patch_ind(id self, SEL _cmd, NSUInteger points, id patch, NSUInteger patch_offset,
+                          id indirect, NSUInteger offset)
+{
+    COUNT_TRACE_WORK(H_T_PATCH_IND, FP_INDIRECT, (id, SEL, NSUInteger, id, NSUInteger, id, NSUInteger),
+                     points, patch, patch_offset, indirect, offset);
+}
+static void h_t_indexed_patch(id self, SEL _cmd, NSUInteger points, NSUInteger start, NSUInteger count,
+                              id patch, NSUInteger patch_offset, id control, NSUInteger control_offset,
+                              NSUInteger instances, NSUInteger base)
+{
+    COUNT_TRACE_WORK(H_T_INDEXED_PATCH, FP_DRAW,
+                     (id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger, NSUInteger, NSUInteger),
+                     points, start, count, patch, patch_offset, control, control_offset, instances, base);
+}
+static void h_t_indexed_patch_ind(id self, SEL _cmd, NSUInteger points, id patch, NSUInteger patch_offset,
+                                  id control, NSUInteger control_offset, id indirect, NSUInteger offset)
+{
+    COUNT_TRACE_WORK(H_T_INDEXED_PATCH_IND, FP_INDIRECT, (id, SEL, NSUInteger, id, NSUInteger, id, NSUInteger, id, NSUInteger),
+                     points, patch, patch_offset, control, control_offset, indirect, offset);
+}
+static void h_t_dispatch(id self, SEL _cmd, MTLSize grid, MTLSize threads)
+{
+    COUNT_TRACE_WORK(H_T_DISPATCH, FP_DISPATCH, (id, SEL, MTLSize, MTLSize), grid, threads);
+}
+static void h_t_dispatch_groups(id self, SEL _cmd, MTLSize grid, MTLSize threads)
+{
+    COUNT_TRACE_WORK(H_T_DISPATCH_GROUPS, FP_DISPATCH, (id, SEL, MTLSize, MTLSize), grid, threads);
+}
+static void h_t_icb(id self, SEL _cmd, id buffer, NSRange range)
+{
+    COUNT_TRACE_WORK(H_T_ICB, FP_ICB, (id, SEL, id, NSRange), buffer, range);
+}
+static void h_t_icb_ind(id self, SEL _cmd, id buffer, id range, NSUInteger offset)
+{
+    COUNT_TRACE_WORK(H_T_ICB_IND, FP_ICB, (id, SEL, id, id, NSUInteger), buffer, range, offset);
+}
+static void h_t_4_icb_ind(id self, SEL _cmd, id buffer, uint64_t range)
+{
+    COUNT_TRACE_WORK(H_T_4_ICB_IND, FP_ICB, (id, SEL, id, uint64_t), buffer, range);
+}
+#undef COUNT_TRACE_WORK
 
 /* blits: exact ranges */
 static uint64_t img_bytes(NSUInteger bpr, NSUInteger bpi, MTLSize sz)
@@ -7864,6 +8049,42 @@ static const hook_def blit_hooks[] = {
     HD(H_B_SYNCT, "synchronizeTexture:slice:level:", h_b_synct),
 };
 
+#define TRACE_ICB_RANGE HD(H_T_ICB, "executeCommandsInBuffer:withRange:", h_t_icb)
+#define TRACE_ICB_INDIRECT HD(H_T_ICB_IND, "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:", h_t_icb_ind)
+static const hook_def render_trace_hooks[] = {
+    HD(H_T_DRAW, "drawPrimitives:vertexStart:vertexCount:", h_t_draw),
+    HD(H_T_DRAW_I, "drawPrimitives:vertexStart:vertexCount:instanceCount:", h_t_draw_i),
+    HD(H_T_DRAW_B, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", h_t_draw_b),
+    HD(H_T_MESH_GROUPS, "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", h_t_mesh_groups),
+    HD(H_T_MESH, "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", h_t_mesh),
+    HD(H_T_TILE, "dispatchThreadsPerTile:", h_t_tile),
+    HD(H_T_PATCH, "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:", h_t_patch),
+    HD(H_T_PATCH_IND, "drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:", h_t_patch_ind),
+    HD(H_T_INDEXED_PATCH, "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:"
+       "controlPointIndexBufferOffset:instanceCount:baseInstance:", h_t_indexed_patch),
+    HD(H_T_INDEXED_PATCH_IND, "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:"
+       "controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:", h_t_indexed_patch_ind),
+    TRACE_ICB_RANGE, TRACE_ICB_INDIRECT,
+};
+static const hook_def compute_trace_hooks[] = {
+    HD(H_T_DISPATCH, "dispatchThreads:threadsPerThreadgroup:", h_t_dispatch),
+    HD(H_T_DISPATCH_GROUPS, "dispatchThreadgroups:threadsPerThreadgroup:", h_t_dispatch_groups),
+    TRACE_ICB_RANGE, TRACE_ICB_INDIRECT,
+};
+#define TRACE_4_ICB_INDIRECT HD(H_T_4_ICB_IND, "executeCommandsInBuffer:indirectBuffer:", h_t_4_icb_ind)
+static const hook_def mtl4_render_trace_hooks[] = {
+    TRACE_ICB_RANGE, TRACE_4_ICB_INDIRECT,
+    HD(H_R_CSA, "setColorStoreAction:atIndex:", h_r_csa),
+    HD(H_R_DSA, "setDepthStoreAction:", h_r_dsa),
+    HD(H_R_SSA, "setStencilStoreAction:", h_r_ssa),
+};
+static const hook_def mtl4_compute_trace_hooks[] = {
+    TRACE_ICB_RANGE, TRACE_4_ICB_INDIRECT,
+};
+#undef TRACE_ICB_RANGE
+#undef TRACE_ICB_INDIRECT
+#undef TRACE_4_ICB_INDIRECT
+
 typedef struct { Class cls; int kind; } fp_hooked_class;
 static fp_hooked_class g_hooked[64];
 static int g_nhooked;
@@ -7940,12 +8161,16 @@ static void hook_mtl4_cb(Class cls)
 }
 static void hook_mtl4_encoder(Class cls, int kind)
 {
-    if (kind == FPK_RENDER) install(cls, 106, mtl4_render_hooks, N(mtl4_render_hooks));
+    if (kind == FPK_RENDER)
+        install_with_trace(cls, 106, mtl4_render_hooks, N(mtl4_render_hooks),
+                           mtl4_render_trace_hooks, N(mtl4_render_trace_hooks));
     else if (kind == FPK_ML) {
         static const hook_def ml_hooks[] = { HD(H_END, "endEncoding", h_end) };
         install(cls, 114, ml_hooks, N(ml_hooks));
     }
-    else if (@available(macOS 26.0, *)) install(cls, 112, mtl4_compute_hooks, N(mtl4_compute_hooks));
+    else if (@available(macOS 26.0, *))
+        install_with_trace(cls, 112, mtl4_compute_hooks, N(mtl4_compute_hooks),
+                           mtl4_compute_trace_hooks, N(mtl4_compute_trace_hooks));
 }
 static void hook_mtl4_argument(Class cls) { install(cls, 111, mtl4_argument_hooks, N(mtl4_argument_hooks)); }
 static void hook_mtl4_compiler(Class cls)
@@ -7961,8 +8186,10 @@ static void hook_mtl4_buffer(Class cls) { install(cls, 109, mtl4_buffer_hooks, N
 static void hook_mtl4_texture(Class cls) { install(cls, 110, mtl4_texture_hooks, N(mtl4_texture_hooks)); }
 static void hook_encoder(Class cls, int kind)
 {
-    if (kind == FPK_RENDER) install(cls, kind, render_hooks, N(render_hooks));
-    else if (kind == FPK_COMPUTE) install(cls, kind, compute_hooks, N(compute_hooks));
+    if (kind == FPK_RENDER)
+        install_with_trace(cls, kind, render_hooks, N(render_hooks), render_trace_hooks, N(render_trace_hooks));
+    else if (kind == FPK_COMPUTE)
+        install_with_trace(cls, kind, compute_hooks, N(compute_hooks), compute_trace_hooks, N(compute_trace_hooks));
     else install(cls, kind, blit_hooks, N(blit_hooks));
 }
 
