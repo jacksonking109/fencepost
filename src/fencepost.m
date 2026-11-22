@@ -732,6 +732,8 @@ typedef struct fp_trace_encoder {
     struct fp_trace_encoder *next;
     struct fp_trace_cb *cb;
     uint64_t uid, start, end, thread, gpu_start, gpu_end;
+    uint64_t creation_start, creation_end, native_end;
+    SEL factory;
     uint64_t first_sample, last_sample;  /* written by the completion callback before it takes g_lock */
     int sample, sample_ended, selected, kind, args_dropped;
     char label[64], mtl4_cb_label[48];
@@ -1206,7 +1208,7 @@ static void trace_start(void)
     trace_header(f, 'M', 0, 0, NULL, "process_name");
     fputs(",\"ts\":0.000,\"args\":{\"name\":", f);
     trace_string(f, [[NSProcessInfo processInfo] processName].UTF8String);
-    fputs(",\"cpu_timing\":true,\"cpu_waits\":true,\"encoder_work\":true}}", f);
+    fputs(",\"cpu_timing\":true,\"cpu_waits\":true,\"encoder_work\":true,\"encoder_cpu\":true}}", f);
     trace_write(TRACE_METADATA, f, &record, &length, 1);
 }
 
@@ -1292,19 +1294,27 @@ static void trace_slice(FILE *f, const fp_trace_span *span, const char *kind, co
     trace_us(f, (int64_t)(span->end - span->start));
 }
 
-/* g_lock is held. Top-level calls on a thread never overlap on this track. */
+static fp_trace_track *trace_submit_track(uint64_t thread, const char *title)
+{
+    fp_trace_track *track = (fp_trace_track *)CFDictionaryGetValue(g_trace_submit_threads, TRACE_KEY(thread));
+    if (!track) {
+        track = calloc(1, sizeof *track);
+        fp_trace_lane lane = { .tid = trace_name_track(title) };
+        PUSH(track->lanes, track->n, track->cap, lane);
+        CFDictionarySetValue(g_trace_submit_threads, TRACE_KEY(thread), track);
+    }
+    return track;
+}
+
+/* g_lock is held. Top-level calls on a thread never overlap with each other. */
 static void trace_cpu_submit(fp_trace_span span, const char *name, const char *wait_kind,
                              int metal, int timed_out)
 {
     uint64_t thread = 0;
     pthread_threadid_np(NULL, &thread);
-    span.tid = (int)(uintptr_t)CFDictionaryGetValue(g_trace_submit_threads, TRACE_KEY(thread));
-    if (!span.tid) {
-        char title[64];
-        snprintf(title, sizeof title, "CPU submit %llu", TRACE_U64(thread));
-        span.tid = trace_name_track(title);
-        CFDictionarySetValue(g_trace_submit_threads, TRACE_KEY(thread), TRACE_KEY(span.tid));
-    }
+    char title[64];
+    snprintf(title, sizeof title, "CPU submit %llu", TRACE_U64(thread));
+    span.tid = trace_submit_track(thread, title)->lanes[0].tid;
     char *record = NULL;
     size_t length = 0;
     FILE *f = open_memstream(&record, &length);
@@ -1320,6 +1330,36 @@ static void trace_cpu_submit(fp_trace_span span, const char *name, const char *w
         fputs("}}", f);
     }
     trace_write(span.frame, f, &record, &length, 1);
+}
+
+static void trace_encoder_cpu_slice(const fp_trace_encoder *e, const fp_trace_span *span,
+                                    const char *category, const char *name)
+{
+    char *record = NULL;
+    size_t length = 0;
+    FILE *f = open_memstream(&record, &length);
+    if (f) {
+        trace_slice(f, span, category, name);
+        fprintf(f, ",\"args\":{\"uid\":%llu,\"frame\":%llu,\"metal\":%d",
+                TRACE_U64(e->uid), TRACE_U64(span->frame + 1), e->cb->mtl4 ? 4 : 3);
+        trace_label(f, "kind", kind_name[e->kind]);
+        fputs("}}", f);
+    }
+    trace_write(span->frame, f, &record, &length, 1);
+}
+
+static void trace_encoder_cpu(const fp_trace_encoder *e, const char *name)
+{
+    if (!e->creation_start || !e->native_end) return;
+    char title[64];
+    snprintf(title, sizeof title, "CPU submit %llu", TRACE_U64(e->thread));
+    fp_trace_track *track = trace_submit_track(e->thread, title);
+    fp_trace_span creation = { .frame = e->span.frame, .start = e->creation_start,
+                               .end = e->creation_end, .tid = track->lanes[0].tid };
+    trace_encoder_cpu_slice(e, &creation, "cpu encoder creation", sel_getName(e->factory));
+    fp_trace_span open = { .frame = e->span.frame, .start = e->creation_end, .end = e->native_end };
+    open.tid = trace_lane(track, title, &open);
+    trace_encoder_cpu_slice(e, &open, "cpu encoder open", name);
 }
 
 static void trace_cpu_commit_locked(int mtl4)
@@ -1833,10 +1873,13 @@ static void trace_encoder_register(fp_trace_encoder *e, fp_node *n)
     CFDictionarySetValue(g_trace_nodes, TRACE_KEY(e->uid), &e->span);
 }
 
-static void trace_encoder_end(const fp_node *n)
+static void trace_encoder_end(const fp_node *n, uint64_t native_end)
 {
     fp_trace_encoder *e = trace_live_encoder(n->uid);
-    if (e) e->end = trace_clock();
+    if (e) {
+        e->end = trace_clock();
+        e->native_end = native_end;
+    }
 }
 
 /* Lay out estimates in encode order before any links are settled. Keep
@@ -1951,6 +1994,7 @@ static void trace_place_encoder_impl(fp_trace_encoder *e, int finalizing)
                 fprintf(f, ",\"args\":{\"uid\":%llu}}", TRACE_U64(e->uid));
             }
             trace_write(e->span.frame, f, &cpu_record, &cpu_length, 1);
+            trace_encoder_cpu(e, name);
         } else if (!g_ring || e->span.frame >= g_ring_floor) e->span.tid = 0;
     } else g_trace_dropped++;
 done:
@@ -2032,9 +2076,10 @@ static void trace_analyse(const fp_node *n)
     FILE *f = open_memstream(&e->args, &length);
     if (!f) goto drop;
     fprintf(f, "\"uid\":%llu,\"cb\":%llu,\"queue\":%d,\"frame\":%llu,\"chain_depth\":%u,\"accesses\":%d,"
-            "\"after_declared_barrier\":%s", TRACE_U64(n->uid),
+            "\"after_declared_barrier\":%s,\"queue_seq\":%llu", TRACE_U64(n->uid),
             TRACE_U64(e->cb->mtl4 ? e->cb->uid : n->cb_uid), e->cb->queue,
-            TRACE_U64(n->frame + 1), n->depth, n->nacc, n->req_mark ? "true" : "false");
+            TRACE_U64(n->frame + 1), n->depth, n->nacc, n->req_mark ? "true" : "false",
+            TRACE_U64(n->queue_seq));
     trace_encoder_work(f, n, e);
     if (e->cb->mtl4) {
         fprintf(f, ",\"logical_cb\":%llu,\"mtl4_sync\":[", TRACE_U64(n->cb_uid));
@@ -5414,12 +5459,27 @@ static MTLBlitPassDescriptor *trace_blit_pass(fp_trace_encoder *e, MTLBlitPassDe
 
 #define TRACE_ENCODER() (OUTER && g_trace_enabled ? trace_encoder_begin(self) : NULL)
 
+static inline void trace_creation_begin(fp_trace_encoder *trace, SEL factory)
+{
+    if (trace) {
+        trace->factory = factory;
+        trace->creation_start = trace_clock();
+    }
+}
+
+static inline void trace_creation_end(fp_trace_encoder *trace)
+{
+    if (trace) trace->creation_end = trace_clock();
+}
+
 static id h_cb_renc(id self, SEL _cmd, MTLRenderPassDescriptor *d)
 {
     ENTER;
     fp_trace_encoder *trace = TRACE_ENCODER();
     MTLRenderPassDescriptor *sampled = trace ? trace_render_pass(trace, d) : nil;
+    trace_creation_begin(trace, _cmd);
     id enc = ORIG(H_CB_RENC, id (*)(id, SEL, id))(self, _cmd, sampled ?: d);
+    trace_creation_end(trace);
     if (sampled) [sampled release];
     LEAVE;
     if (!OUTER) return enc;
@@ -5444,7 +5504,9 @@ static id h_cb_cenc(id self, SEL _cmd)
     ENTER;
     fp_trace_encoder *trace = TRACE_ENCODER();
     MTLComputePassDescriptor *d = trace ? trace_compute_pass(trace, nil, MTLDispatchTypeSerial) : nil;
+    trace_creation_begin(trace, _cmd);
     id enc = d ? [self computeCommandEncoderWithDescriptor:d] : ORIG(H_CB_CENC, id (*)(id, SEL))(self, _cmd);
+    trace_creation_end(trace);
     if (d) [d release];
     LEAVE;
     if (OUTER) on_encoder(self, enc, FPK_COMPUTE, trace);
@@ -5455,7 +5517,9 @@ static id h_cb_cenc_dt(id self, SEL _cmd, NSUInteger dt)
     ENTER;
     fp_trace_encoder *trace = TRACE_ENCODER();
     MTLComputePassDescriptor *d = trace ? trace_compute_pass(trace, nil, dt) : nil;
+    trace_creation_begin(trace, _cmd);
     id enc = d ? [self computeCommandEncoderWithDescriptor:d] : ORIG(H_CB_CENC_DT, id (*)(id, SEL, NSUInteger))(self, _cmd, dt);
+    trace_creation_end(trace);
     if (d) [d release];
     LEAVE;
     if (OUTER) on_encoder(self, enc, FPK_COMPUTE, trace);
@@ -5466,7 +5530,9 @@ static id h_cb_cenc_d(id self, SEL _cmd, id d)
     ENTER;
     fp_trace_encoder *trace = TRACE_ENCODER();
     MTLComputePassDescriptor *sampled = trace && d ? trace_compute_pass(trace, d, MTLDispatchTypeSerial) : nil;
+    trace_creation_begin(trace, _cmd);
     id enc = ORIG(H_CB_CENC_D, id (*)(id, SEL, id))(self, _cmd, sampled ?: d);
+    trace_creation_end(trace);
     if (sampled) [sampled release];
     LEAVE;
     if (OUTER) on_encoder(self, enc, FPK_COMPUTE, trace);
@@ -5477,7 +5543,9 @@ static id h_cb_benc(id self, SEL _cmd)
     ENTER;
     fp_trace_encoder *trace = TRACE_ENCODER();
     MTLBlitPassDescriptor *d = trace ? trace_blit_pass(trace, nil) : nil;
+    trace_creation_begin(trace, _cmd);
     id enc = d ? [self blitCommandEncoderWithDescriptor:d] : ORIG(H_CB_BENC, id (*)(id, SEL))(self, _cmd);
+    trace_creation_end(trace);
     if (d) [d release];
     LEAVE;
     if (OUTER) on_encoder(self, enc, FPK_BLIT, trace);
@@ -5488,7 +5556,9 @@ static id h_cb_benc_d(id self, SEL _cmd, id d)
     ENTER;
     fp_trace_encoder *trace = TRACE_ENCODER();
     MTLBlitPassDescriptor *sampled = trace && d ? trace_blit_pass(trace, d) : nil;
+    trace_creation_begin(trace, _cmd);
     id enc = ORIG(H_CB_BENC_D, id (*)(id, SEL, id))(self, _cmd, sampled ?: d);
+    trace_creation_end(trace);
     if (sampled) [sampled release];
     LEAVE;
     if (OUTER) on_encoder(self, enc, FPK_BLIT, trace);
@@ -5650,7 +5720,9 @@ static id h_mtl4_render(id self, SEL _cmd, id desc)
 {
     ENTER;
     fp_trace_encoder *trace = TRACE_ENCODER();
+    trace_creation_begin(trace, _cmd);
     id enc = ORIG(H_4_RENDER, id (*)(id, SEL, id))(self, _cmd, desc);
+    trace_creation_end(trace);
     LEAVE;
     if (OUTER) {
         if (@available(macOS 26.0, *)) {
@@ -5666,7 +5738,9 @@ static id h_mtl4_render_opts(id self, SEL _cmd, id desc, NSUInteger options)
 {
     ENTER;
     fp_trace_encoder *trace = TRACE_ENCODER();
+    trace_creation_begin(trace, _cmd);
     id enc = ORIG(H_4_RENDER_OPTS, id (*)(id, SEL, id, NSUInteger))(self, _cmd, desc, options);
+    trace_creation_end(trace);
     LEAVE;
     if (OUTER) {
         if (@available(macOS 26.0, *)) {
@@ -5686,7 +5760,9 @@ static id h_mtl4_compute(id self, SEL _cmd)
 {
     ENTER;
     fp_trace_encoder *trace = TRACE_ENCODER();
+    trace_creation_begin(trace, _cmd);
     id enc = ORIG(H_4_COMPUTE, id (*)(id, SEL))(self, _cmd);
+    trace_creation_end(trace);
     LEAVE;
     if (OUTER) {
         fp_node *n = on_encoder_kind(self, enc, FPK_COMPUTE, trace, 1);
@@ -5701,7 +5777,9 @@ static id h_mtl4_ml(id self, SEL _cmd)
 {
     ENTER;
     fp_trace_encoder *trace = TRACE_ENCODER();
+    trace_creation_begin(trace, _cmd);
     id enc = ORIG(H_4_ML, id (*)(id, SEL))(self, _cmd);
+    trace_creation_end(trace);
     LEAVE;
     if (OUTER && enc) {
         pthread_mutex_lock(&g_lock);
@@ -7318,6 +7396,7 @@ static void h_end(id self, SEL _cmd)
         }
     }
     ORIG(H_END, void (*)(id, SEL))(self, _cmd);
+    uint64_t native_end = OUTER && g_trace_enabled ? trace_clock() : 0;
     LEAVE;
     if (!OUTER) return;
     if (!n) n = cur_node(self);
@@ -7361,7 +7440,7 @@ static void h_end(id self, SEL _cmd)
         else if (label) snprintf(n->label, sizeof n->label, "%s", label.UTF8String);
     }
     pthread_mutex_lock(&g_lock);
-    if (g_trace_enabled) trace_encoder_end(n);
+    if (native_end) trace_encoder_end(n, native_end);
     n->state = 2;
     atomic_store_explicit(&n->open_uid, 0, memory_order_release);
     pthread_mutex_unlock(&g_lock);
@@ -8746,7 +8825,7 @@ __attribute__((visibility("default"))) int fencepost_test_safety_trace_recycled(
     n->state = 4;
     snprintf(n->label, sizeof n->label, "recycled safety encoder");
     trace_encoder_register(encoder, n);
-    trace_encoder_end(n);
+    trace_encoder_end(n, 0);
     fp_trace_cb *trace = buffer->trace;
     trace_phase_node(trace, n, NULL, 0);
     trace_analyse(n);
