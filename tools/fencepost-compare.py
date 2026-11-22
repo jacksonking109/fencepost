@@ -10,6 +10,11 @@ from statistics import median
 
 
 ENCODERS = ("render", "compute", "blit", "machine learning")
+WORK_FIELDS = ("draws", "dispatches", "indirect_calls", "icb_executes")
+CPU_ENCODER_METRICS = {
+    "cpu encoder creation": "encoder_creation_cpu",
+    "cpu encoder open": "encoder_open_cpu",
+}
 METRICS = (
     ("frame_time", "Frame time", "ms"),
     ("gpu_time", "GPU time", "ms"),
@@ -19,6 +24,11 @@ METRICS = (
     ("blit", "Blit encoders", "count"),
     ("draws", "Draws", "count"),
     ("dispatches", "Dispatches", "count"),
+    ("draws_per_render_encoder", "Draws per render encoder", "calls/encoder"),
+    ("dispatches_per_compute_encoder", "Dispatches per compute encoder", "calls/encoder"),
+    ("encoder_creation_cpu", "Encoder creation CPU", "ms"),
+    ("encoder_open_cpu", "Encoder open CPU", "ms"),
+    ("attachment_load_store_pairs", "Attachment load/store pairs on the same texture", "count"),
     ("fence_waits", "Fence wait entries", "count"),
     ("event_waits", "Event wait entries", "count"),
     ("encoded_queue_waits", "Encoded queue waits", "count"),
@@ -79,6 +89,26 @@ def span_time(spans):
     return total / 1000
 
 
+def attachment_pairs(render_encoders):
+    if any("attachments" not in data or "queue_seq" not in data for data in render_encoders):
+        return None
+    stored = defaultdict(set)
+    pairs = 0
+    for data in sorted(render_encoders, key=lambda data: (data["queue"], data["queue_seq"])):
+        prior = stored[data["queue"]]
+        attachments = data["attachments"]
+        # MTLLoadActionLoad is 1. Store (1), StoreAndMultisampleResolve (3)
+        # and CustomSampleDepthStore (5) store the primary texture.
+        loads = {a["texture"] for a in attachments if a["load_action"] == 1}
+        stores = {a["texture"] for a in attachments if a["store_action"] in (1, 3, 5)}
+        stores.update(a["resolve_texture"] for a in attachments
+                      if a["store_action"] in (2, 3) and "resolve_texture" in a)
+        pairs += len(loads & prior)
+        prior.difference_update(a["texture"] for a in attachments)
+        prior.update(stores)
+    return pairs
+
+
 def read_frames(events, window):
     frames = {}
     encoders = defaultdict(list)
@@ -88,8 +118,11 @@ def read_frames(events, window):
     cpu_commits = defaultdict(list)
     cpu_waits = defaultdict(Counter)
     encoded_queue_waits = Counter()
+    encoder_cpu = defaultdict(dict)
     cpu_timing = False
     cpu_wait_timing = False
+    encoder_work = False
+    encoder_timing = False
     for event in events:
         phase = event.get("ph")
         kind = event.get("cat")
@@ -97,6 +130,8 @@ def read_frames(events, window):
         if phase == "M" and event.get("name") == "process_name":
             cpu_timing |= data.get("cpu_timing") is True
             cpu_wait_timing |= data.get("cpu_waits") is True
+            encoder_work |= data.get("encoder_work") is True
+            encoder_timing |= data.get("encoder_cpu") is True
         elif phase == "i" and kind == "cpu commit":
             cpu_commits[data["frame"]].append(event["ts"])
         elif phase != "X":
@@ -108,6 +143,8 @@ def read_frames(events, window):
             encoded_queue_waits[data["frame"]] += 1
         elif kind == "cpu wait":
             cpu_waits[data["frame"]][event["name"]] += event["dur"]
+        elif kind in CPU_ENCODER_METRICS:
+            encoder_cpu[CPU_ENCODER_METRICS[kind]][data["uid"]] = event["dur"]
         elif kind == "frame" and "frame" in data:
             frames[data["frame"]] = event
         elif kind in ENCODERS and "frame" in data:
@@ -157,17 +194,39 @@ def read_frames(events, window):
             row["command_buffers"] = buffer_counts[frame]
         row["fence_waits"] = sum_known(fence_count(data) for _, data in records)
         row["event_waits"] = sum_known(entry_count(data.get("event_waits")) for _, data in records)
+        by_kind = defaultdict(list)
+        for kind, data in records:
+            by_kind[kind].append(data)
         for kind, field in (("render", "draws"), ("compute", "dispatches")):
-            matching = [count(data.get(field)) for category, data in records if category == kind]
-            if matching:
-                row[field] = sum_known(matching)
+            matching = by_kind[kind]
+            if matching or encoder_work:
+                total = sum_known(count(data.get(field)) for data in matching)
+                row[field] = total
+                if matching and total is not None:
+                    row[f"{field}_per_{kind}_encoder"] = total / len(matching)
+        if encoder_work:
+            row["attachment_load_store_pairs"] = attachment_pairs(by_kind["render"])
+            for field in WORK_FIELDS:
+                row[f"{field}_by_kind"] = {
+                    kind: sum_known(count(data.get(field)) for data in by_kind[kind])
+                    for kind in ENCODERS[:2]
+                }
+        if encoder_timing:
+            for field in CPU_ENCODER_METRICS.values():
+                durations = encoder_cpu[field]
+                totals = {}
+                for kind in ENCODERS:
+                    duration = sum_known(durations.get(data.get("uid")) for data in by_kind[kind])
+                    totals[kind] = duration / 1000 if duration is not None else None
+                row[field] = sum_known(totals.values())
+                row[f"{field}_by_kind"] = totals
     return values
 
 
 def summarize(rows, metric, selector=None):
     recorded = [row[metric] for row in rows.values() if row.get(metric) is not None]
     if selector is not None:
-        recorded = [durations.get(selector, 0) for durations in recorded]
+        recorded = [value for breakdown in recorded if (value := breakdown.get(selector, 0)) is not None]
     values = sorted(gap for gaps in recorded for gap in gaps) if metric == "cpu_commit_gap" else sorted(recorded)
     result = dict(samples=len(values), median=None, p90=None, max=None, total=None)
     if values:
@@ -194,6 +253,11 @@ def compare_metric(a, b, key, selector=None):
     return dict(a=first, b=second, ratio=ratio)
 
 
+def compare_by_kind(a, b, kinds, fields):
+    return {kind: {field: compare_metric(a, b, f"{field}_by_kind", kind) for field in fields}
+            for kind in kinds}
+
+
 def compare(a, b):
     metrics = []
     for key, name, unit in METRICS:
@@ -208,7 +272,9 @@ def compare(a, b):
             selectors.update(row.get(selector_key, {}))
     return dict(frames={"a": list(a), "b": list(b)}, metrics=sorted(metrics, key=difference, reverse=True),
                 cpu_blocked_by_selector={selector: compare_metric(a, b, selector_key, selector)
-                                         for selector in sorted(selectors)})
+                                         for selector in sorted(selectors)},
+                encoder_work_by_kind=compare_by_kind(a, b, ENCODERS[:2], WORK_FIELDS),
+                encoder_cpu_by_kind=compare_by_kind(a, b, ENCODERS, CPU_ENCODER_METRICS.values()))
 
 
 def print_table(result):
@@ -217,13 +283,14 @@ def print_table(result):
 
     frames = result["frames"]
     print(f"Frames: A={len(frames['a'])}, B={len(frames['b'])}")
-    print(f"{'Metric':<22} {'A med/p90/max':>23} {'B med/p90/max':>23} {'A total':>9} {'B total':>9} {'B/A':>8}")
-    for metric in result["metrics"]:
+    labels = [metric["name"] + (" (ms)" if metric["unit"] == "ms" else "") for metric in result["metrics"]]
+    width = max(map(len, labels))
+    print(f"{'Metric':<{width}} {'A med/p90/max':>23} {'B med/p90/max':>23} {'A total':>9} {'B total':>9} {'B/A':>8}")
+    for metric, label in zip(result["metrics"], labels):
         a, b = metric["a"], metric["b"]
-        label = metric["name"] + (" (ms)" if metric["unit"] == "ms" else "")
         bands = ["/".join(number(side[key]) for key in ("median", "p90", "max"))
                  if side["samples"] else "n/a" for side in (a, b)]
-        print(f"{label:<22} {bands[0]:>23} {bands[1]:>23} "
+        print(f"{label:<{width}} {bands[0]:>23} {bands[1]:>23} "
               f"{number(a['total']):>9} {number(b['total']):>9} {number(metric['ratio']):>8}")
 
 

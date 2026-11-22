@@ -106,7 +106,9 @@ slice after the preceding encoder or at the command buffer start. It has `gpu_ti
 When the command buffer has no GPU span, its encoders use a separate CPU encode time queue track.
 The **CPU encode** tracks show the work of creating and ending encoders on each CPU thread.
 The **CPU submit** tracks show Metal 3 and Metal 4 commit timestamps and wall-clock time in blocking Metal
-calls. Shared-event wait slices include whether the wait timed out. Metal 4 queue `waitForEvent:value:` and
+calls, encoder creation calls, and intervals from factory return through `endEncoding` return. Encoder intervals
+use the creating thread's track, with extra lanes for overlapping open intervals. Shared-event wait slices
+include whether the wait timed out. Metal 4 queue `waitForEvent:value:` and
 `waitForDrawable:` appear as `queue wait (encoded)` slices. These calls encode GPU dependencies.
 
 Arrows show fence waits, event waits and work that completed before the next commit. Event arrows start on the
@@ -152,7 +154,11 @@ sample count for each metric. A total requires a value for every selected frame.
 | GPU time | Union of GPU-timed `command buffer` slices assigned to the frame by their first recorded encoder. Overlap across queues counts once. Untimed submissions and slices without a matching encoder are excluded, so this measures recorded submission time. A Metal 4 batch has one timing span. |
 | Command buffers | Distinct `cb` IDs on Metal 3 encoder slices or `logical_cb` IDs within each Metal 4 batch, assigned to the first recorded frame for that buffer. Encoderless command buffers lack a frame join in these traces. |
 | Render, compute and blit encoders | Counts of the corresponding encoder slices using `args.frame`. Counts are unavailable when the number of encoder records disagrees with the frame's encoder total. |
-| Draws and dispatches | Optional `args.draws` on render encoder slices and `args.dispatches` on compute encoder slices. The built-in writer currently emits neither, so those rows appear only when supplied by a trace. |
+| Draws and dispatches | Direct draw calls on render encoders and direct dispatch calls on compute encoders. Each API call counts once, regardless of instance count or grid size. JSON under `encoder_work_by_kind` also includes tile dispatches on render encoders and separate counts for calls with indirect arguments and ICB executes. Metal 4 compute encoders can issue blits, which contribute zero dispatches. |
+| Draws per render encoder and dispatches per compute encoder | The matching direct call count divided by the number of encoders of that kind in the frame. Empty encoders count in the divisor. A frame with no matching encoder has no sample. The table total sums the per-frame averages. |
+| Encoder creation CPU | Sum of encoder factory call durations in milliseconds per submission frame. Metal 3 covers render, compute and blit factories, including descriptor and dispatch-type variants. Metal 4 covers render (including options), compute and machine learning. Metal 4 blits use the compute encoder. JSON splits the sums by encoder kind under `encoder_cpu_by_kind`. |
+| Encoder open CPU | Sum of elapsed milliseconds from factory return through `endEncoding` return, assigned to the same frame and grouped by kind as creation. Overlap, blocking and time between API calls are included. |
+| Attachment load/store pairs on the same texture | An attachment load preceded by a render attachment store to the same texture object, on the same queue in the same frame, including resolve targets. Each loading encoder can contribute one pair per texture. The trace records the effective load and store actions for each populated color, depth and stencil slot, including explicit store-action overrides and the endpoints of stitched Metal 4 passes. |
 | Fence and event wait entries | Lengths of the encoder's `fence_waits` and `event_waits` arrays. Metal 4 fence waits come from `fence wait` entries in `mtl4_sync`. An active event wait can appear on multiple encoders. Each recorded entry contributes to the count. |
 | Encoded queue waits | Count of calls to Metal 4 queue `waitForEvent:value:` and `waitForDrawable:` per frame. Each call is counted once. |
 | CPU blocked | Sum of wall-clock time per frame, in milliseconds, in `waitUntilCompleted`, `waitUntilScheduled`, `waitUntilSignaledValue:timeoutMS:` and `nextDrawable`. Each call contributes its full duration to the frame active when it starts. Times on different CPU threads are added even if they overlap. A recorded frame with no calls contributes zero. JSON includes the same per-frame statistics in milliseconds for each observed selector under `cpu_blocked_by_selector`. |
@@ -164,6 +170,13 @@ listed above. It omits Wine/NT waits, application semaphores and other waits out
 Older traces without the `cpu_timing` flag in process metadata show `n/a` for encoded queue waits and CPU commit
 gaps. Traces without the `cpu_waits` flag show `n/a` for CPU blocked. Compare counts older Metal 4 queue waits
 under Encoded queue waits even when the trace labeled them `cpu wait`.
+
+The encoder metrics cover completed, recorded encoders. They omit Metal 3 parallel render encoders, failed
+factory calls, and work inside ICBs. Creation timing measures the Metal factory call used by the trace, which
+can be the descriptor variant when GPU sampling is enabled. Open time measures wall time, including time
+spent outside Metal while the encoder is open. Attachment pairs group by object identity, so texture views,
+heap aliases, subresources, cross-queue or cross-frame transitions, and physical GPU memory traffic are
+outside the metric. Traces predating `encoder_work` and `encoder_cpu` lack the corresponding measurements.
 
 ## Metal 4
 
