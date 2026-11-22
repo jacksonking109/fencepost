@@ -27,6 +27,7 @@
 #import <objc/runtime.h>
 #include <Block.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <errno.h>
@@ -1194,7 +1195,7 @@ static void trace_start(void)
     trace_header(f, 'M', 0, 0, NULL, "process_name");
     fputs(",\"ts\":0.000,\"args\":{\"name\":", f);
     trace_string(f, [[NSProcessInfo processInfo] processName].UTF8String);
-    fputs(",\"cpu_timing\":true}}", f);
+    fputs(",\"cpu_timing\":true,\"cpu_waits\":true}}", f);
     trace_write(TRACE_METADATA, f, &record, &length, 1);
 }
 
@@ -1281,7 +1282,8 @@ static void trace_slice(FILE *f, const fp_trace_span *span, const char *kind, co
 }
 
 /* g_lock is held. Top-level calls on a thread never overlap on this track. */
-static void trace_cpu_submit(fp_trace_span span, const char *name, int wait, int mtl4)
+static void trace_cpu_submit(fp_trace_span span, const char *name, const char *wait_kind,
+                             int metal, int timed_out)
 {
     uint64_t thread = 0;
     pthread_threadid_np(NULL, &thread);
@@ -1296,12 +1298,15 @@ static void trace_cpu_submit(fp_trace_span span, const char *name, int wait, int
     size_t length = 0;
     FILE *f = open_memstream(&record, &length);
     if (f) {
-        if (wait) trace_slice(f, &span, "queue wait (encoded)", name);
+        if (wait_kind) trace_slice(f, &span, wait_kind, name);
         else {
             trace_header(f, 'i', span.tid, span.start, "cpu commit", name);
             fputs(",\"s\":\"t\"", f);
         }
-        fprintf(f, ",\"args\":{\"frame\":%llu,\"metal\":%d}}", TRACE_U64(span.frame + 1), mtl4 ? 4 : 3);
+        fprintf(f, ",\"args\":{\"frame\":%llu", TRACE_U64(span.frame + 1));
+        if (metal) fprintf(f, ",\"metal\":%d", metal);
+        if (timed_out >= 0) fprintf(f, ",\"timed_out\":%s", timed_out ? "true" : "false");
+        fputs("}}", f);
     }
     trace_write(span.frame, f, &record, &length, 1);
 }
@@ -1311,7 +1316,7 @@ static void trace_cpu_commit_locked(int mtl4)
     if (g_trace_stopped || !trace_frame_selected(g_frame_cur)) return;
     if (!g_trace_origin) trace_start();
     fp_trace_span span = { .frame = g_frame_cur, .start = trace_clock() };
-    trace_cpu_submit(span, mtl4 ? "MTL4 commit" : "MTLCommandBuffer commit", 0, mtl4);
+    trace_cpu_submit(span, mtl4 ? "MTL4 commit" : "MTLCommandBuffer commit", NULL, mtl4 ? 4 : 3, -1);
 }
 
 static void trace_mtl4_cpu_commit(void)
@@ -1321,7 +1326,7 @@ static void trace_mtl4_cpu_commit(void)
     pthread_mutex_unlock(&g_lock);
 }
 
-static uint64_t trace_cpu_wait_begin(uint64_t *frame)
+static uint64_t trace_wait_begin(uint64_t *frame)
 {
     pthread_mutex_lock(&g_lock);
     *frame = g_frame_cur;
@@ -1331,12 +1336,13 @@ static uint64_t trace_cpu_wait_begin(uint64_t *frame)
     return selected ? trace_clock() : 0;
 }
 
-static void trace_cpu_wait_end(uint64_t frame, uint64_t start, SEL selector)
+static void trace_wait_end(uint64_t frame, uint64_t start, SEL selector, const char *kind,
+                           int metal, int timed_out)
 {
     fp_trace_span span = { .frame = frame, .start = start, .end = trace_clock() };
     pthread_mutex_lock(&g_lock);
     if (!g_trace_stopped && (!g_ring || frame >= g_ring_floor))
-        trace_cpu_submit(span, sel_getName(selector), 1, 1);
+        trace_cpu_submit(span, sel_getName(selector), kind, metal, timed_out);
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -4471,6 +4477,7 @@ enum {
     H_C4_COMPUTE, H_C4_COMPUTE_LINK, H_C4_RENDER, H_C4_RENDER_LINK, H_C4_SPECIALIZE,
     H_C4_COMPUTE_A, H_C4_COMPUTE_LINK_A, H_C4_RENDER_A, H_C4_RENDER_LINK_A, H_C4_SPECIALIZE_A,
     H_C4_REFLECTION,
+    H_CB_WAIT_COMPLETED, H_CB_WAIT_SCHEDULED, H_EV_WAIT_SIGNALED, H_DEV_NEWSEV_HANDLE, H_LAYER_NEXT_DRAWABLE,
     H_COUNT
 };
 
@@ -4524,6 +4531,7 @@ static void hook_queue(Class cls);
 static void hook_cb(Class cls);
 static void hook_encoder(Class cls, int kind);
 static void hook_event(Class cls);
+static void hook_shared_event_wait(Class cls);
 static void h_mtl4_end(id self, SEL _cmd);
 static void hook_mtl4_cb(Class cls);
 static void hook_mtl4_encoder(Class cls, int kind);
@@ -4691,6 +4699,18 @@ static id h_dev_newsev(id self, SEL _cmd)
 {
     ENTER; id e = ORIG(H_DEV_NEWSEV, id (*)(id, SEL))(self, _cmd); LEAVE;
     if (OUTER) on_event(e);
+    return e;
+}
+static id h_dev_newsev_handle(id self, SEL _cmd, id handle)
+{
+    ENTER;
+    id e = nil;
+    @try {
+        e = ORIG(H_DEV_NEWSEV_HANDLE, id (*)(id, SEL, id))(self, _cmd, handle);
+    } @finally {
+        LEAVE;
+    }
+    if (OUTER && e) hook_shared_event_wait(object_getClass(e));
     return e;
 }
 static id h_dev_newev(id self, SEL _cmd)
@@ -6500,6 +6520,23 @@ static void h_cb_commit(id self, SEL _cmd)
     }
 }
 
+static void h_cb_wait_cpu(id self, SEL _cmd, int hook_id)
+{
+    ENTER;
+    @try {
+        void (*original)(id, SEL) = ORIG(hook_id, void (*)(id, SEL));
+        uint64_t frame = 0;
+        uint64_t start = OUTER ? trace_wait_begin(&frame) : 0;
+        original(self, _cmd);
+        if (start) trace_wait_end(frame, start, _cmd, "cpu wait", 3, -1);
+    } @finally {
+        LEAVE;
+    }
+}
+
+static void h_cb_wait_completed(id self, SEL _cmd) { h_cb_wait_cpu(self, _cmd, H_CB_WAIT_COMPLETED); }
+static void h_cb_wait_scheduled(id self, SEL _cmd) { h_cb_wait_cpu(self, _cmd, H_CB_WAIT_SCHEDULED); }
+
 typedef struct {
     fp_trace_cb *trace;
     fp_queue *queue;
@@ -7078,9 +7115,9 @@ static void h_mtl4_wait(id self, SEL _cmd, id event, uint64_t value)
     ENTER;
     if (OUTER) mtl4_record_event(self, (fp_item){ 2, 0, event_key(event, 0), value });
     uint64_t frame = 0;
-    uint64_t start = __builtin_expect(g_trace_enabled, 0) && OUTER ? trace_cpu_wait_begin(&frame) : 0;
+    uint64_t start = __builtin_expect(g_trace_enabled, 0) && OUTER ? trace_wait_begin(&frame) : 0;
     ORIG(H_4_WAIT, void (*)(id, SEL, id, uint64_t))(self, _cmd, event, value);
-    if (start) trace_cpu_wait_end(frame, start, _cmd);
+    if (start) trace_wait_end(frame, start, _cmd, "queue wait (encoded)", 4, -1);
     LEAVE;
 }
 
@@ -7113,9 +7150,9 @@ static void h_mtl4_drawable_wait(id self, SEL _cmd, id drawable)
     /* This acquires the drawable for upcoming work, which ends at signalDrawable:. */
     ENTER;
     uint64_t frame = 0;
-    uint64_t start = __builtin_expect(g_trace_enabled, 0) && OUTER ? trace_cpu_wait_begin(&frame) : 0;
+    uint64_t start = __builtin_expect(g_trace_enabled, 0) && OUTER ? trace_wait_begin(&frame) : 0;
     ORIG(H_4_DRAWABLE_WAIT, void (*)(id, SEL, id))(self, _cmd, drawable);
-    if (start) trace_cpu_wait_end(frame, start, _cmd);
+    if (start) trace_wait_end(frame, start, _cmd, "queue wait (encoded)", 4, -1);
     LEAVE;
 }
 
@@ -7130,6 +7167,36 @@ static void h_ev_set(id self, SEL _cmd, uint64_t v)
     pthread_mutex_lock(&g_lock);
     if (v > owner->history.cpu_max) { owner->history.cpu_max = v; process_pending(0); }
     pthread_mutex_unlock(&g_lock);
+}
+
+static BOOL h_ev_wait_signaled(id self, SEL _cmd, uint64_t value, uint64_t timeout)
+{
+    ENTER;
+    @try {
+        BOOL (*original)(id, SEL, uint64_t, uint64_t) = ORIG(H_EV_WAIT_SIGNALED, BOOL (*)(id, SEL, uint64_t, uint64_t));
+        uint64_t frame = 0;
+        uint64_t start = OUTER ? trace_wait_begin(&frame) : 0;
+        BOOL signaled = original(self, _cmd, value, timeout);
+        if (start) trace_wait_end(frame, start, _cmd, "cpu wait", 0, !signaled);
+        return signaled;
+    } @finally {
+        LEAVE;
+    }
+}
+
+static id h_layer_next_drawable(id self, SEL _cmd)
+{
+    ENTER;
+    @try {
+        id (*original)(id, SEL) = ORIG(H_LAYER_NEXT_DRAWABLE, id (*)(id, SEL));
+        uint64_t frame = 0;
+        uint64_t start = OUTER ? trace_wait_begin(&frame) : 0;
+        id drawable = original(self, _cmd);
+        if (start) trace_wait_end(frame, start, _cmd, "cpu wait", 0, -1);
+        return drawable;
+    } @finally {
+        LEAVE;
+    }
 }
 
 /* every encoder */
@@ -7552,6 +7619,9 @@ static const hook_def device_hooks[] = {
     HD(H_DEV_NEWSEV, "newSharedEvent", h_dev_newsev),
     HD(H_DEV_NEWEV, "newEvent", h_dev_newev),
 };
+static const hook_def device_wait_hooks[] = {
+    HD(H_DEV_NEWSEV_HANDLE, "newSharedEventWithHandle:", h_dev_newsev_handle),
+};
 static const hook_def mtl4_device_hooks[] API_AVAILABLE(macos(26.0)) = {
     HD(H_4_DEV_Q, "newMTL4CommandQueue", h_mtl4_dev_q),
     HD(H_4_DEV_Q_DESC, "newMTL4CommandQueueWithDescriptor:error:", h_mtl4_dev_q_desc),
@@ -7720,6 +7790,16 @@ static const hook_def cb_hooks[] = {
 static const hook_def event_hooks[] = {
     HD(H_EV_SET, "setSignaledValue:", h_ev_set),
 };
+static const hook_def cb_wait_hooks[] = {
+    HD(H_CB_WAIT_COMPLETED, "waitUntilCompleted", h_cb_wait_completed),
+    HD(H_CB_WAIT_SCHEDULED, "waitUntilScheduled", h_cb_wait_scheduled),
+};
+static const hook_def shared_event_wait_hooks[] = {
+    HD(H_EV_WAIT_SIGNALED, "waitUntilSignaledValue:timeoutMS:", h_ev_wait_signaled),
+};
+static const hook_def layer_wait_hooks[] = {
+    HD(H_LAYER_NEXT_DRAWABLE, "nextDrawable", h_layer_next_drawable),
+};
 static const hook_def render_hooks[] = {
     HD(H_END, "endEncoding", h_end),
     HD(H_USE, "useResource:usage:", h_use),
@@ -7789,7 +7869,8 @@ static fp_hooked_class g_hooked[64];
 static int g_nhooked;
 static _Atomic(const fp_hooked_class *) g_last_hooked;
 
-static void install(Class cls, int kind, const hook_def *defs, size_t n)
+static void install_with_trace(Class cls, int kind, const hook_def *defs, size_t n,
+                               const hook_def *trace_defs, size_t trace_n)
 {
     if (!cls) return;
     const fp_hooked_class *last = atomic_load_explicit(&g_last_hooked, memory_order_acquire);
@@ -7804,6 +7885,9 @@ static void install(Class cls, int kind, const hook_def *defs, size_t n)
         }
     }
     for (size_t i = 0; i < n; i++) hook(cls, defs[i].h, defs[i].sel, defs[i].imp);
+    if (g_trace_enabled)
+        for (size_t i = 0; i < trace_n; i++)
+            hook(cls, trace_defs[i].h, trace_defs[i].sel, trace_defs[i].imp);
     /* Publish an immutable entry only after the class has been hooked. */
     if (g_nhooked < (int)(sizeof g_hooked / sizeof g_hooked[0])) {
         fp_hooked_class *entry = &g_hooked[g_nhooked++];
@@ -7812,10 +7896,16 @@ static void install(Class cls, int kind, const hook_def *defs, size_t n)
     }
     pthread_mutex_unlock(&g_lock);
 }
+
+static void install(Class cls, int kind, const hook_def *defs, size_t n)
+{
+    install_with_trace(cls, kind, defs, n, NULL, 0);
+}
+
 #define N(a) (sizeof a / sizeof a[0])
 static void hook_device(Class cls)
 {
-    install(cls, 100, device_hooks, N(device_hooks));
+    install_with_trace(cls, 100, device_hooks, N(device_hooks), device_wait_hooks, N(device_wait_hooks));
     if (@available(macOS 26.0, *)) {
         install(cls, 104, mtl4_device_hooks, N(mtl4_device_hooks));
         if (g_capture_available) {
@@ -7827,8 +7917,23 @@ static void hook_device(Class cls)
     }
 }
 static void hook_queue(Class cls) { install(cls, 101, queue_hooks, N(queue_hooks)); }
-static void hook_cb(Class cls) { install(cls, 102, cb_hooks, N(cb_hooks)); }
-static void hook_event(Class cls) { install(cls, 103, event_hooks, N(event_hooks)); }
+static void hook_cb(Class cls)
+{
+    install_with_trace(cls, 102, cb_hooks, N(cb_hooks), cb_wait_hooks, N(cb_wait_hooks));
+}
+static void hook_event(Class cls)
+{
+    install_with_trace(cls, 103, event_hooks, N(event_hooks), shared_event_wait_hooks, N(shared_event_wait_hooks));
+}
+static void hook_shared_event_wait(Class cls) { install(cls, 115, shared_event_wait_hooks, N(shared_event_wait_hooks)); }
+static void hook_drawable_wait(void)
+{
+    Class cls = objc_lookUpClass("CAMetalLayer");
+    /* QuartzCore can be loaded after Fencepost. Load it now only for traced runs. */
+    if (!cls && dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_LAZY | RTLD_LOCAL))
+        cls = objc_lookUpClass("CAMetalLayer");
+    install(cls, 116, layer_wait_hooks, N(layer_wait_hooks));
+}
 static void hook_mtl4_cb(Class cls)
 {
     if (@available(macOS 26.0, *)) install(cls, 105, mtl4_cb_hooks, N(mtl4_cb_hooks));
@@ -8114,6 +8219,7 @@ __attribute__((constructor)) static void fp_init(void)
     g_spike_enabled = strcmp(getenv("FENCEPOST_SPIKE") ?: "", "0") != 0;
     if ((p = getenv("FENCEPOST_CAPTURE")) && *p) capture_init(p);
     if ((p = getenv("FENCEPOST_TRACE")) && *p) trace_init(p);
+    if (g_trace_enabled) hook_drawable_wait();
     if ((p = getenv("FENCEPOST_MAX_REPORTS"))) g_max_reports = atol(p);
     if ((p = getenv("FENCEPOST_POSSIBLE"))) g_show_possible = atoi(p);
     if ((p = getenv("FENCEPOST_SUMMARY_SECS"))) g_summary_secs = atoi(p);
