@@ -314,10 +314,18 @@ def check_trace(events, args):
         assert (finish["tid"], finish["ts"]) == (target["tid"], target["ts"]), finish
         if start["ts"] > finish["ts"]:
             backward[cat] += 1
-            if cat in ("fence", "event"):
-                assert cat == "fence" and source["cat"] == target["cat"] == "render", (start, finish)
-                assert any(wait["last_updater_uid"] == first and wait["stage"] == "fragment"
-                           for wait in target["args"]["fence_waits"]), (start, finish)
+            if cat in ("fence", "event") and not (source["args"].get("estimated")
+                                                  or target["args"].get("estimated")):
+                # Measured spans may overlap only where the fence allows it: the target (a render
+                # pass) waits only before its fragment stage, so its vertex stage may start early, or
+                # the source (a render pass) updated the fence after its vertex stage, so its
+                # fragment stage may still be running. Estimates carry no such guarantee.
+                waits = [wait for wait in target["args"]["fence_waits"] if wait["last_updater_uid"] == first]
+                fragment_wait = target["cat"] == "render" and any(wait["stage"] == "fragment" for wait in waits)
+                after_vertex = source["cat"] == "render" and any(
+                    update["stage"] == "vertex" and update["fence"] in {wait["fence"] for wait in waits}
+                    for update in source["args"].get("fence_updates", []))
+                assert cat == "fence" and (fragment_wait or after_vertex), (start, finish)
 
     markers = [event for event in events if event["ph"] == "i" and marker_kind(event)]
     counts = Counter(marker_kind(event) for event in markers)

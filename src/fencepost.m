@@ -1905,7 +1905,9 @@ static void trace_layout_encoders(fp_trace_cb *c)
                 while (next && (!next->selected || !trace_sampled(next))) next = next->next;
                 limit = next ? MIN(next->gpu_start, c->gpu_end) : c->gpu_end;
             }
-            uint64_t start = MAX(c->gpu_start, MIN(prev_end, c->gpu_end));
+            /* Overlapping sampled spans can end after the next sampled encoder starts; an estimate
+             * placed there would sit after work it is ordered before. Keep it at or before that start. */
+            uint64_t start = MAX(c->gpu_start, MIN(MIN(prev_end, c->gpu_end), limit));
             e->span.start = start;
             e->span.end = MAX(start, MIN(start + 1000, limit));
         }
