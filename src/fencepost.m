@@ -8502,7 +8502,11 @@ static void trace_init(const char *path)
     atexit(final_summary);
 }
 
-__attribute__((constructor)) static void fp_init(void)
+/* Fuzz harnesses #include this file and call the pieces they need themselves. */
+#ifndef FENCEPOST_FUZZ
+__attribute__((constructor))
+#endif
+static void fp_init(void)
 {
     const char *p = getenv("FENCEPOST_LOG");
     if (p && *p) g_out = fp_open_path(p, "a");
