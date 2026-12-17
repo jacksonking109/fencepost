@@ -350,6 +350,22 @@ int main(void)
             b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
             ev.signaledValue = 1;   /* a is still held by its gate */
             check("CPU sets the waited value while the producer runs", 1, 0);
+
+            /* The consumer is committed but held behind an uncommitted command buffer on its queue
+             * when the CPU sets the value: fencepost has not taken it in yet. Fresh queues: the
+             * control above leaves a gated command buffer on qa until the end. */
+            qa = [dev newCommandQueue]; qb = [dev newCommandQueue];
+            id<MTLCommandBuffer> hold = [qb commandBuffer];
+            [hold enqueue];
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
+            a = newcb(qa, 1); rclear(a, t, nil, 0, nil, 0); [a commit];
+            ((id<MTLSharedEvent>)gates.lastObject).signaledValue = 1;   /* a's gate */
+            [a waitUntilCompleted];
+            usleep(50000);   /* let the completed handlers run */
+            ev.signaledValue = 1;
+            [hold commit];
+            check("CPU sets the waited value while the consumer is held behind its queue", 0, 0);
         }
 
         /* The consumer's own signal is behind its wait. The independent

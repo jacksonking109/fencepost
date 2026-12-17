@@ -60,7 +60,7 @@
 #define FP_EVHIST       64
 #define FP_SIGMAP       (1 << 14)
 #define FP_ENTCAP       512
-#define FP_PEND_TIMEOUT 256             /* commits (and CPU event sets) a node may wait for an event signal */
+#define FP_PEND_TIMEOUT 256             /* commits and CPU event sets a node may wait for an event signal */
 #define FP_HOOKCLS      8
 
 enum { FP_RD = 1, FP_WR = 2, FP_MAYBE = 4 };    /* FP_MAYBE: declared read+write, may not write */
@@ -203,7 +203,7 @@ typedef struct { fp_acc a; uint64_t uid, aseq; } fp_ent;
 typedef struct { void *key; fp_ent *w; int nw, cw; fp_ent *r; int nr, cr; } fp_obj;   /* writes (incl. may-write) and pure reads */
 typedef struct {
     int known, gpu;
-    uint64_t cpu_max, nh, rotated_max;
+    uint64_t cpu_max, cpu_tick, nh, rotated_max;   /* cpu_tick: g_tick taken just before the set that raised cpu_max */
     struct { uint64_t val, uid; } h[FP_EVHIST];
 } fp_ev;
 
@@ -3484,9 +3484,9 @@ static int ready(fp_node *n, int force)
                 PUSH(n->ed, n->ned, n->ced, e);
                 done = 1;
             }
-            if (!done && !pending_signal && ev->cpu_max >= w.val) {   /* released by a CPU set, at this tick */
+            if (!done && !pending_signal && ev->cpu_max >= w.val) {   /* released by a CPU set */
                 done = 1;
-                if (g_tick > n->release_tick) n->release_tick = g_tick;
+                if (ev->cpu_tick > n->release_tick) n->release_tick = ev->cpu_tick;
             }
             if (!done && (force == 2 || (force && !pending_signal) || g_tick - n->pend_since > FP_PEND_TIMEOUT)) {
                 if (ev->gpu) { n->uncertain = 1; g_st[ST_UNCERTAIN]++; }
@@ -7338,16 +7338,26 @@ static void h_mtl4_drawable_wait(id self, SEL _cmd, id drawable)
 
 static void h_ev_set(id self, SEL _cmd, uint64_t v)
 {
-    ENTER; ORIG(H_EV_SET, void (*)(id, SEL, uint64_t))(self, _cmd, v); LEAVE;
-    if (!OUTER) return;
-    FPEventOwner *owner = objc_getAssociatedObject(self, &g_event_owner_key);
+    ENTER;
+    FPEventOwner *owner = OUTER ? objc_getAssociatedObject(self, &g_event_owner_key) : nil;
+    uint64_t tick = 0;
+    if (owner) {
+        /* A new tick, taken before the set as commit does: work that completed before the set has
+         * done_tick < tick, so it is ordered before the waits the set releases; work whose completion
+         * handler runs after this point is not. Always, not only while nodes are pending: a waiter can
+         * be committed but held behind an uncommitted command buffer on its queue. */
+        pthread_mutex_lock(&g_lock);
+        if (v > owner->history.cpu_max) ++g_tick;
+        tick = g_tick;
+        pthread_mutex_unlock(&g_lock);
+    }
+    ORIG(H_EV_SET, void (*)(id, SEL, uint64_t))(self, _cmd, v);
+    LEAVE;
     if (!owner) return;
     pthread_mutex_lock(&g_lock);
     if (v > owner->history.cpu_max) {
         owner->history.cpu_max = v;
-        /* A new tick: work that completed before this set has done_tick < it, so it is ordered
-         * before the waits the set releases now (ready() records the tick). */
-        if (g_npend) ++g_tick;
+        owner->history.cpu_tick = tick;   /* ready() gives the waits this releases this tick */
         process_pending(0);
     }
     pthread_mutex_unlock(&g_lock);

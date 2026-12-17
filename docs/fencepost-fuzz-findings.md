@@ -224,8 +224,10 @@ edge, so `order_tick` stayed at Y's own commit tick. The ticks also could not ex
 `g_tick` advanced only on commits, so P's `done_tick` and the set fell on the same tick.
 
 **Fixed (5c):**
-- `h_ev_set` advances `g_tick` when it raises the CPU value while nodes are pending.
-- `ready()` records that tick in the waiter's new `release_tick` when the CPU value releases a wait.
+- `h_ev_set` advances `g_tick` when it raises the CPU value (refined 12-17, section 7: the tick is
+  taken before the real set and always advanced).
+- `ready()` records that set's tick (`cpu_tick`) in the waiter's new `release_tick` when the CPU value
+  releases a wait.
 - `analyse()` starts `order_tick` from `max(commit_tick, release_tick)`, so successors inherit it as
   well.
 - Side effect: such CPU sets now count toward the 256-commit pending timeout (`FP_PEND_TIMEOUT`,
@@ -271,9 +273,84 @@ no drain in 5 s aborts.
 2026-12-16, 15 min: 620,903 inputs, no crash, sanitizer report or hang (1,729 edges). Its 41 dumps
 pass the trace checker.
 
+### 7. Generator: waits before their signal and CPU-released waits; audit sweep (2026-12-17)
+
+**Generator.** `fuzz_races` can now emit both patterns behind 5a and 5c.
+- **Input flag 4:** a cross-queue wait may target a command buffer that is not yet committed. Choice 2
+  targets the last command buffer on the producer's queue instead of the producer's own, which is the
+  5a shape.
+- **Input flag 8:** a conflict may be ordered through a CPU set. The waiter waits for a value of a
+  separate event. The harness sets that value only after every command buffer it orders has
+  completed and fencepost's completion handler has run (`wait_seen`).
+- **No hangs:** the wait graph is kept acyclic (`dep_cb`/`dep_cpu`), and a waited-for command buffer
+  is never dropped. CPU waits and the waits before a CPU set touch only command buffers whose
+  dependencies are all committed or set. Drain commits everything, then makes the outstanding sets in
+  order.
+- **CPU-wait op:** it now also waits for fencepost's completion handler.
+- **New mutants:** 7 sets a CPU slot without waiting, and 8 skips waits encoded before their signal.
+
+**Rediscovery.** The new generator, built against older detector commits, finds both bugs on its own:
+
+| Detector | 5 min of fuzzing | Violations without a CPU set |
+|---|---|---|
+| be6bf3f (neither fix) | 33,863 violations; 23,468 with the later-signal choice | 0 at first; 12 with the later-signal choice (5a) |
+| 0a6d8ca (5a fixed) | 23,352 (5c) | 0 |
+| 13dc358 (5a, 5c fixed) | 0 | 0 |
+
+**A slip in today's 5c refinement, found by the generator in its first minute.** The refinement takes
+the CPU set's tick before the real set, as commit does, so a completion that lands between the two is
+not counted as ordered. It advanced the tick only while nodes were pending. A waiter committed but held
+behind an uncommitted command buffer on its queue is not pending yet, so the set did not advance the
+tick, and a producer completed just before it shared the set's tick: a false RACE. The tick now always
+advances on a set that raises the value. Fixed scenario 7 and an fptest case cover it.
+
+**Audit sweep.** A read-only Opus pass over the detector listed six candidates. Each became a fixed
+scenario, with the expected count written down before it ran:
+
+| Scenario | Candidate | Want | Got | Verdict |
+|---|---|---|---|---|
+| 8 / R4 | CPU already set the value; a GPU signal of it after P is committed earlier; Y binds to the GPU signal | +1 | 0 | missed race |
+| 9 / R1 | A waits for P's mid-buffer signal and completes; B is committed afterwards. Completion of A is not passed back to P | 0 | +1 | false RACE (also found by the generator) |
+| 10 / R1b | as 9, with the CPU learning of the signal via `waitUntilSignaledValue` (the usual D3D12 fence wait; outside the README's rules) | 0 | +1 | false RACE |
+| 11 / R2 | Q and W both released only by value 1; Q's own later signal of 2 is committed first, and W binds to it | +1 | 0 | missed race |
+| 12 / R3 | signal 1,100 encoders after the producer (beyond `FP_QRECENT`) | 0 | +1 | false RACE |
+| 13 / R5 | satisfying value rotated out of the 64-entry event history; no "uncertain" mark | 0 (or possible) | +1 | false RACE (certain) |
+| 14 / R6 | `FP_ENTCAP` eviction hides an unordered reader | +1 | +1 | not reproduced |
+
+The generator also found R1 on its own, as a timing-dependent candidate in its first 15-minute run.
+The model had chained n8 → cb1's signal → n16; n16 completed before CPU set 0; set 0 → n24. That
+ordering is real, but fencepost only learns that cb1 completed from cb1's own handler. Its documented
+rules do not pass a completion back to earlier work. The model now enters a CPU-set vertex only from
+the encoder whose completion the set waited for, or from an earlier set (`reach()`), so it makes no
+such claim. R1 stays covered by scenario 9.
+
+**Validation of the generator and today's detector changes:**
+- Scenarios 1–14 give the counts in the table.
+- Mutants 1–8 are all caught in 60 s each (VIOLATIONS 19,479, 10,218, 5,610, 11,196, 6,341, 6,926,
+  5,242, 2,570).
+- Rediscovery in 2 min: be6bf3f gives 10,940 violations, 13 of them without a CPU set; 0a6d8ca gives
+  10,461, none without one.
+- The README suite passes on both slices, fptest 47/47. A first run had a 5 s stall: the new fptest
+  case reused a queue that the previous case leaves gated. It now uses fresh queues.
+- A 15-minute oracle run: 485,276 inputs, 37,153 waits committed before their signal, and 140,776 CPU
+  sets; VIOLATIONS 0, and no crash or hang.
+
+Also noted by reading:
+- `ST_WINDOW` can never rise, because `scan()` drops out-of-window entries before `ordered()` counts
+  them.
+- A command buffer's 33rd and later event waits are ignored (`nactive < 32`).
+
+Two open questions about Metal itself decide further cases. Does a blocked event wait also stall later
+command buffers on the queue? Does an enqueued-later buffer start only after its predecessor is
+committed? Both are listed in the audit and not tested.
+
+None of 8–13 is fixed. Each changes what the detector treats as ordered, so each needs Jackson's
+decision.
+
 ## Still to do
-- Race-detector oracle: done for Metal 3 (section 5). Left out: shared fences with several updaters,
-  waits committed before their signal and waits the CPU releases (5a and 5c live there; covered only by
-  the fixed scenarios 1–5), parallel render encoders, Metal 4.
+- Race-detector oracle: done for Metal 3 (sections 5 and 7). Left out: shared fences with several
+  updaters, parallel render encoders, Metal 4 (including the Metal 4 twins of 5a and 5c, queue-level
+  waits, unexamined).
+- Audit findings 8–13 (section 7): decide and fix, one at a time, each with its scenario as acceptance.
 - The Metal 4 path (mtl4test/mtl4races operations) in the generator.
 - Optional: `tools/fencepost-compare.py` with atheris.

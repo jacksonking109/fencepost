@@ -410,8 +410,8 @@ in Xcode. Metal 4 game capture under Wine and simultaneous native ends on the sa
 - **Ancestor sets:** for each node and stage, fencepost keeps a bitset of everything ordered before it, over a sliding
   window of 4096 nodes. A query is one bit test.
 - **When analysis runs:** at `commit`. A node whose event wait is not yet signalled waits until it is, or until the CPU
-  sets the value, or for 256 commits (CPU sets made while work is pending count as commits here). Work that
-  completed before the CPU set is ordered before the work the set releases.
+  sets the value, or for 256 commits (CPU event sets count as commits here). Work that completed before the
+  CPU set is ordered before the work the set releases.
 - **Tracked resources** are skipped: Metal orders those itself.
 
 ## Metal 3 limits
@@ -548,14 +548,15 @@ python3 -I tests/mtl4_overhead.py arm64 x86_64
 python3 -I tests/mtl4_overhead.py --trace-timing arm64 x86_64
 ```
 
-`tests/fptest.m` runs 46 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
+`tests/fptest.m` runs 47 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
 and idle commits. Cases include
 
 - a fence updated after the vertex stage while the write happens in the fragment stage;
 - a fence re-updated by an unrelated encoder before the wait;
 - a wait committed before its signal on another queue;
 - a producer that completes after that wait is committed but before the signal is;
-- a wait the CPU releases by setting the event, after the producer completed or while it still runs;
+- a wait the CPU releases by setting the event, after the producer completed or while it still runs, and while
+  the waiting command buffer is still held behind an uncommitted one on its queue;
 - a fence that must be resolved in enqueue order, not commit order;
 - mip levels written and read through views;
 - a fence wait that crosses a frame boundary, which must not lengthen the new frame's chain.

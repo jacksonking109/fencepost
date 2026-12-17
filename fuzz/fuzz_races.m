@@ -10,6 +10,10 @@
  *  - an event signal S (encoded at commit, end of the command buffer): (x, F) -> S for every encoder x
  *    earlier in that queue's execution order; a wait for it: S -> (y, V) for the encoders that follow
  *    the wait in the same command buffer;
+ *  - a CPU set K (of a value a command buffer waits for): (x, F) -> K for every encoder x of the command
+ *    buffers K waits for (complete, and seen complete by fencepost, before the set) and those before
+ *    them on their queue; K-1 -> K; and K -> (y, V) for the encoders after the wait. Only x itself, or
+ *    an earlier set, may lead into K (see reach());
  *  - drain: everything committed, CPU-waited on, and seen completed by fencepost is ordered before
  *    everything committed afterwards (the model is simply reset).
  * An access to an untracked resource is emitted only if plain reachability orders it against every
@@ -22,14 +26,18 @@
  * Valid Metal, cannot hang: an encoder is created, filled and ended in one operation; every encoder
  * has its own fence, per queue; execution order on a queue is creation order (a command buffer is
  * enqueued before the next one on its queue is created), and each command buffer's signal value is
- * reserved at creation, so event values rise; an event wait asks only for the value of a command
- * buffer that is committed together with everything before it on its queue; a CPU wait is made only
- * on such a command buffer. Deviation from fuzz_hooks.m: a "gate" shared event, opened by the CPU
+ * reserved at creation, so event values rise. An event wait may ask for the signal of a command buffer
+ * not yet committed (input flag 4), and a wait may be released by a CPU set (flag 8), so the wait
+ * graph is kept acyclic (dep_cb/dep_cpu): nothing waits for a command buffer or CPU set that waits for
+ * it, a waited-for command buffer is never dropped, and drain commits everything, then makes the
+ * outstanding CPU sets in order. A CPU wait, and the waits before a CPU set, are made only on command
+ * buffers whose every dependency is committed or set. Deviation from fuzz_hooks.m: a "gate" shared event, opened by the CPU
  * unconditionally before any CPU wait, holds a queue's work in flight (as tests/fptest.m does), since
  * otherwise tiny workloads finish before the next commit and hide missing ordering.
  * Not covered: parallel render encoders (fencepost does not follow them), heaps, Metal 4.
  *
- * Env: Z_RACES_MUTATE=1..6 breaks one ordering mechanism on purpose (oracle self-check);
+ * Env: Z_RACES_MUTATE=1..8 breaks one ordering mechanism on purpose (oracle self-check);
+ *      7 sets a CPU slot without waiting for the work it orders, 8 skips waits encoded before their signal;
  *      Z_RACES_RAWWAIT=1 also counts "waitUntilCompleted returned" as an ordering, without waiting
  *      for fencepost's completion handler; Z_RACES_NOGATE=1; Z_RACES_KEEPGOING=1 (count, don't abort);
  *      Z_RACES_DUMP=1 prints every program.
@@ -38,12 +46,13 @@
 #define FENCEPOST_TEST_HOOKS
 #include "../src/fencepost.m"
 
-enum { MAXCB = 10, MAXOPS = 40, MAXN = 48, MAXACC = 8, MAXEVW = 16, MAXBAR = 4,
-       NV = 2 * MAXN + MAXCB, NW = (NV + 63) / 64,
+enum { MAXCB = 10, MAXOPS = 40, MAXN = 48, MAXACC = 8, MAXEVW = 16, MAXBAR = 4, MAXCPU = 6,
+       NV = 2 * MAXN + MAXCB + MAXCPU, NW = (NV + 63) / 64,
        R_T0 = 0, R_T1, R_T2, R_T3, R_M, R_B0, R_B1, R_B2, NRES,     /* T0,T1,B0 tracked */
        M_RD = 1, M_WR = 2 };
 enum { K_RENDER = 1, K_COMPUTE, K_BLIT };
-enum { MUT_FENCE_SAME = 1, MUT_FENCE_CROSS, MUT_EVENT, MUT_UPD_STAGE, MUT_WAIT_STAGE, MUT_DRAIN };
+enum { MUT_FENCE_SAME = 1, MUT_FENCE_CROSS, MUT_EVENT, MUT_UPD_STAGE, MUT_WAIT_STAGE, MUT_DRAIN,
+       MUT_CPU_SET, MUT_EARLY_WAIT };
 
 typedef struct { uint8_t res, rw, sf, sl; uint32_t a0, a1; } zacc;
 typedef struct {
@@ -55,7 +64,9 @@ typedef struct {
     id<MTLCommandBuffer> cb;
     int queue, pos, nenc, committed, enqueued, dropped, rawdone;
     uint64_t sigval;
-    int nevw; struct { int cb; } evw[MAXEVW];   /* waits for the signal of command buffer .cb */
+    int nevw; struct { int cb, cpu, early; } evw[MAXEVW];   /* waits for the signal of command buffer .cb, or (cb < 0)
+                                                       * for CPU set .cpu */
+    uint64_t fpuid;                             /* fencepost's id for it, taken at commit */
     int nbar, bar[MAXBAR];                      /* barrier after this many encoders */
 } zcb;
 
@@ -78,7 +89,15 @@ static int z_mutate, z_rawwait, z_nogate, z_keepgoing, z_dump;
 static char z_prog[32768]; static size_t z_proglen;
 static long z_inputs, z_encoders, z_violations, z_blind;
 static long z_n_fence_same, z_n_fence_cross, z_n_event, z_n_transitive, z_n_dropped, z_n_barrier_waits,
-            z_n_barriers, z_n_abandoned, z_n_rawdone, z_n_drains, z_n_weak_wait, z_n_mutated, z_n_dropped_enc;
+            z_n_barriers, z_n_abandoned, z_n_rawdone, z_n_drains, z_n_weak_wait, z_n_mutated, z_n_dropped_enc,
+            z_n_early, z_n_cpu_wait, z_n_cpu_sets;
+/* CPU sets: slot k of this input sets z_cpuev to .val once every command buffer in .need (and everything
+ * before each on its queue) has completed and fencepost has seen it complete. Slots are set in order. */
+typedef struct { uint64_t val; uint32_t need; int set; } zcpu;
+static zcpu z_cpu[MAXCPU]; static int z_ncpu;
+static id<MTLSharedEvent> z_cpuev;
+static uint64_t z_cpuval;
+static int z_early_on, z_cpu_on;
 
 static const char *k_shaders =
     "#include <metal_stdlib>\n"
@@ -113,16 +132,17 @@ static void z_summary(void)
     fprintf(stderr, "fuzz_races: %ld inputs, %ld encoders, %ld drains; ordered conflicts emitted: %ld by a same-cb fence, "
             "%ld by a cross-cb fence, %ld by an event, %ld already ordered (transitive/completed), %ld fragment-only waits; "
             "%ld barriers, %ld barrier waits; %ld accesses dropped, %ld encoders abandoned, %ld raw-wait orderings; "
+            "%ld waits committed before their signal, %ld CPU-slot waits, %ld CPU sets; "
             "%ld mutated emissions; VIOLATIONS %ld, blind-counter rises %ld\n",
             z_inputs, z_encoders, z_n_drains, z_n_fence_same, z_n_fence_cross, z_n_event, z_n_transitive, z_n_weak_wait,
-            z_n_barriers, z_n_barrier_waits, z_n_dropped, z_n_abandoned, z_n_rawdone, z_n_mutated, z_violations, z_blind);
+            z_n_barriers, z_n_barrier_waits, z_n_dropped, z_n_abandoned, z_n_rawdone, z_n_early, z_n_cpu_wait, z_n_cpu_sets, z_n_mutated, z_violations, z_blind);
     long st[ST_COUNT];
     fencepost_stats(st, ST_COUNT);
     fprintf(stderr, "fuzz_races: fencepost lost %ld nodes; %ld encoders were in dropped command buffers\n", st[ST_LOST], z_n_dropped_enc);
 }
 
 /* Fixed, correctly synchronised programs outside the generator's rules (Z_RACES_SCENARIO=n), found by
- * reading the detector. Each prints the counter deltas; all should be 0 except scenario 5.
+ * reading the detector. Each prints the counter deltas; all should be 0 except scenarios 5, 8, 11 and 14 (real races).
  * 1: a consumer waits for an event before the signal is committed (as fptest's "wait committed before
  *    the signal"), and the producer P, earlier on the signalling queue, completes before the signal's
  *    command buffer S is committed. Y runs after S, S after P.
@@ -130,7 +150,23 @@ static void z_summary(void)
  * 3: Y waits for a value the CPU sets (no GPU signal); P completes after Y's commit and before the
  *    CPU sets the value. Y runs after the set, the set after P: ordered, want 0.
  * 4: as 3, with 130 unrelated commits (sweeps cover every slot) between P's completion and the set: want 0.
- * 5: the control: the CPU sets the value while P is held in flight; Y and P can overlap, want a race. */
+ * 5: the control: the CPU sets the value while P is held in flight; Y and P can overlap, want a race.
+ * 6: a fuzz_races find, reduced (Z_SC_BAR, Z_SC_FRAME, Z_SC_HELD vary it): want 0.
+ * 7: as 3, but Y is committed and held behind an uncommitted command buffer on its queue when the CPU
+ *    sets the value, so fencepost has not phased it yet: want 0.
+ * 8: the CPU has set the value before P, with a GPU signal of the same value after it, is committed; Y
+ *    waits for that value, so it runs while P is held: a real race, want +1.
+ * 9-14: the read-only audit's candidates, expected counts fixed before running them:
+ *  9 (R1): A waits for P's mid-buffer signal and completes; B, committed after, reads P's target while
+ *     P's buffer is held after the signal. P ran before the signal, so before A, so before B: want 0.
+ * 10 (R1b): as 9, but the CPU learns of the signal through waitUntilSignaledValue: want 0 (outside
+ *     the README's rules, but the usual D3D12 fence wait).
+ * 11 (R2): Q and W both wait for value 1, which only cb0 signals; Q's own later signal of 2 is
+ *     committed first. Q and W are unordered: want +1.
+ * 12 (R3): the signal follows the producer by 1,100 empty encoders: want 0.
+ * 13 (R5): the satisfying value is one of 65 signals, rotated out of history: want 0 (or possible).
+ * 14 (R6): 520 chained readers push an unordered gated reader out of the capped shadow list before a
+ *     write that conflicts with it: want +1. */
 static void z_wait_inflight(long want)
 {
     for (int spins = 0; spins < 100000; spins++) {
@@ -142,6 +178,20 @@ static void z_wait_inflight(long want)
     }
     fprintf(stderr, "fuzz_races: scenario: completions not seen\n"); abort();
 }
+static void zcomp(id<MTLCommandBuffer> cb, id r, MTLResourceUsage u)
+{
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e useResource:r usage:u];
+    [e endEncoding];
+}
+static int z_wait_cb(id<MTLCommandBuffer> cb, int ms)   /* 1 once completed; 0 after ms (never blocks forever) */
+{
+    for (int i = 0; i < ms * 10; i++) {
+        if (cb.status >= MTLCommandBufferStatusCompleted) return 1;
+        usleep(100);
+    }
+    return 0;
+}
 static void z_scenario(int which)
 {
     @autoreleasepool {
@@ -149,6 +199,170 @@ static void z_scenario(int which)
         id<MTLSharedEvent> ev = [z_dev newSharedEvent], gate = [z_dev newSharedEvent];
         id<MTLTexture> t = z_tex[2];
         fencepost_stats(s0, ST_COUNT);
+        if (which >= 9) {   /* audit candidates R1-R6 (docs/fencepost-fuzz-findings.md) */
+            id<MTLCommandQueue> q2 = [z_dev newCommandQueue];
+            id<MTLBuffer> u = z_buf[2];
+            if (which == 9 || which == 10) {   /* R1: completion not passed back to work before it */
+                id<MTLCommandBuffer> p = [z_q[0] commandBuffer];
+                zcomp(p, t, MTLResourceUsageWrite);
+                [p encodeSignalEvent:ev value:1];
+                [p encodeWaitForEvent:gate value:1];
+                zcomp(p, u, MTLResourceUsageRead);
+                [p commit];
+                if (which == 9) {
+                    id<MTLCommandBuffer> a = [z_q[1] commandBuffer];
+                    [a encodeWaitForEvent:ev value:1];
+                    zcomp(a, u, MTLResourceUsageRead);
+                    [a commit];
+                    if (!z_wait_cb(a, 3000)) { fprintf(stderr, "fuzz_races: scenario %d: inconclusive (A never ran)\n", which); gate.signaledValue = 1; goto drain_all; }
+                    z_wait_inflight(1);   /* fencepost has seen A complete; P is held */
+                } else if (![ev waitUntilSignaledValue:1 timeoutMS:3000]) {
+                    fprintf(stderr, "fuzz_races: scenario %d: inconclusive (no signal)\n", which); gate.signaledValue = 1; goto drain_all;
+                }
+                id<MTLCommandBuffer> b = [q2 commandBuffer];
+                zcomp(b, t, MTLResourceUsageRead);
+                [b commit];
+                gate.signaledValue = 1;
+            } else if (which == 11) {          /* R2: the wait bound to the first signal in history */
+                id<MTLCommandBuffer> c1 = [z_q[1] commandBuffer];
+                [c1 encodeWaitForEvent:ev value:1];
+                zcomp(c1, t, MTLResourceUsageWrite);
+                [c1 encodeSignalEvent:ev value:2];
+                [c1 commit];
+                id<MTLCommandBuffer> c2 = [q2 commandBuffer];
+                [c2 encodeWaitForEvent:ev value:1];
+                zcomp(c2, t, MTLResourceUsageRead);
+                [c2 commit];
+                id<MTLCommandBuffer> c0 = [z_q[0] commandBuffer];
+                [c0 encodeSignalEvent:ev value:1];
+                [c0 commit];
+            } else if (which == 12) {          /* R3: signal more than FP_QRECENT nodes after the producer */
+                id<MTLCommandBuffer> p = [z_q[0] commandBuffer];
+                [p encodeWaitForEvent:gate value:1];
+                zcomp(p, t, MTLResourceUsageWrite);
+                for (int i = 0; i < 1100; i++) [[p computeCommandEncoder] endEncoding];
+                [p encodeSignalEvent:ev value:1];
+                [p commit];
+                id<MTLCommandBuffer> w = [z_q[1] commandBuffer];
+                [w encodeWaitForEvent:ev value:1];
+                zcomp(w, t, MTLResourceUsageRead);
+                [w commit];
+                gate.signaledValue = 1;
+            } else if (which == 13) {          /* R5: the satisfying signal value rotated out of history */
+                id<MTLCommandBuffer> p = [z_q[0] commandBuffer];
+                [p encodeWaitForEvent:gate value:1];
+                zcomp(p, t, MTLResourceUsageWrite);
+                for (uint64_t v = 1; v <= 65; v++) [p encodeSignalEvent:ev value:v];
+                [p commit];
+                id<MTLCommandBuffer> w = [z_q[1] commandBuffer];
+                [w encodeWaitForEvent:ev value:1];
+                zcomp(w, t, MTLResourceUsageRead);
+                [w commit];
+                gate.signaledValue = 1;
+            } else if (which == 14) {          /* R6: shadow list cap (FP_ENTCAP) evicts an unordered reader */
+                id<MTLCommandBuffer> r0 = [z_q[0] commandBuffer];
+                [r0 encodeWaitForEvent:gate value:1];
+                zcomp(r0, t, MTLResourceUsageRead);
+                [r0 commit];
+                id<MTLFence> f = [z_dev newFence];
+                id<MTLCommandBuffer> x = [z_q[1] commandBuffer];
+                for (int i = 0; i < 520; i++) {
+                    id<MTLComputeCommandEncoder> e = [x computeCommandEncoder];
+                    if (i) [e waitForFence:f];
+                    [e useResource:t usage:MTLResourceUsageRead];
+                    [e updateFence:f];
+                    [e endEncoding];
+                }
+                id<MTLComputeCommandEncoder> e = [x computeCommandEncoder];
+                [e waitForFence:f];
+                [e useResource:t usage:MTLResourceUsageWrite];
+                [e endEncoding];
+                [x commit];
+                gate.signaledValue = 1;
+            }
+        drain_all:
+            gate.signaledValue = 1;
+            for (int spins = 0; spins < 200000; spins++) {
+                pthread_mutex_lock(&g_lock); long inflight = g_inflight; pthread_mutex_unlock(&g_lock);
+                if (!inflight) break;
+                usleep(50);
+            }
+            goto done;
+        }
+        if (which == 8) {   /* the CPU already set the value; a GPU signal of it after P is committed later */
+            ev.signaledValue = 1;
+            id<MTLCommandBuffer> p = [z_q[0] commandBuffer];
+            [p encodeWaitForEvent:gate value:1];
+            id<MTLComputeCommandEncoder> c = [p computeCommandEncoder];
+            [c useResource:t usage:MTLResourceUsageWrite];
+            [c endEncoding];
+            [p encodeSignalEvent:ev value:1];
+            [p commit];
+            id<MTLCommandBuffer> y = [z_q[1] commandBuffer];
+            [y encodeWaitForEvent:ev value:1];   /* already satisfied: Y can run while P is held */
+            c = [y computeCommandEncoder];
+            [c useResource:t usage:MTLResourceUsageRead];
+            [c endEncoding];
+            [y commit];
+            [y waitUntilCompleted];              /* proves Y ran before P */
+            gate.signaledValue = 1;
+            [p waitUntilCompleted];
+            z_wait_inflight(0);
+            goto done;
+        }
+        if (which == 7) {   /* Y committed but held behind an uncommitted command buffer on its queue at the set */
+            id<MTLCommandBuffer> q2 = [z_q[1] commandBuffer];
+            [q2 enqueue];
+            id<MTLCommandBuffer> y = [z_q[1] commandBuffer];
+            [y encodeWaitForEvent:ev value:1];
+            id<MTLComputeCommandEncoder> c = [y computeCommandEncoder];
+            [c useResource:t usage:MTLResourceUsageRead];
+            [c endEncoding];
+            [y commit];
+            id<MTLCommandBuffer> p = [z_q[0] commandBuffer];
+            [p encodeWaitForEvent:gate value:1];
+            c = [p computeCommandEncoder];
+            [c useResource:t usage:MTLResourceUsageWrite];
+            [c endEncoding];
+            [p commit];
+            gate.signaledValue = 1;
+            [p waitUntilCompleted];
+            z_wait_inflight(1);   /* fencepost has seen P complete; Y (committed, held) still counts */
+            ev.signaledValue = 1;
+            [q2 commit];
+            [q2 waitUntilCompleted]; [y waitUntilCompleted];
+            z_wait_inflight(0);
+            goto done;
+        }
+        if (which == 6) {   /* fuzz_races find: P (gated) committed after Y, which waits for a CPU set */
+            id<MTLCommandBuffer> p = [z_q[0] commandBuffer], p2 = nil;
+            [p encodeWaitForEvent:gate value:1];
+            [p enqueue];
+            if (getenv("Z_SC_HELD")) {   /* a later command buffer on P's queue, committed first */
+                p2 = [z_q[0] commandBuffer];
+                [p2 enqueue];
+            }
+            if (getenv("Z_SC_BAR")) fencepost_barrier(p);
+            if (getenv("Z_SC_FRAME")) fencepost_frame(p);
+            if (p2) { [[p2 blitCommandEncoder] endEncoding]; [p2 commit]; }
+            id<MTLComputeCommandEncoder> c = [p computeCommandEncoder];
+            [c useResource:t usage:MTLResourceUsageWrite];
+            [c endEncoding];
+            id<MTLCommandBuffer> y = [z_q[1] commandBuffer];
+            [y encodeWaitForEvent:ev value:1];
+            c = [y computeCommandEncoder];
+            [c useResource:t usage:MTLResourceUsageWrite];
+            [c endEncoding];
+            [y commit];
+            [p commit];
+            gate.signaledValue = 1;
+            [p waitUntilCompleted]; if (p2) [p2 waitUntilCompleted];
+            z_wait_inflight(1);
+            ev.signaledValue = 1;
+            [y waitUntilCompleted];
+            z_wait_inflight(0);
+            goto done;
+        }
         id<MTLCommandBuffer> p = [z_q[0] commandBuffer];
         [p encodeWaitForEvent:gate value:1];
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -237,6 +451,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
         for (int q = 0; q < 2; q++) for (int i = 0; i < MAXN; i++) z_fence[q][i] = [z_dev newFence];
         for (int i = 0; i < 2; i++) z_event[i] = [z_dev newSharedEvent];
         z_gate = [z_dev newSharedEvent];
+        z_cpuev = [z_dev newSharedEvent];
         NSError *error = nil;
         id<MTLLibrary> lib = [z_dev newLibraryWithSource:@(k_shaders) options:nil error:&error];
         if (!lib) { NSLog(@"%@", error); abort(); }
@@ -259,16 +474,24 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
 static int vtx(int node, int stage) { return 2 * node + stage; }
 static int sigvtx(int cb) { return 2 * MAXN + cb; }
 static void edge(int a, int b) { z_adj[a][b / 64] |= 1ull << (b % 64); }
+/* A CPU set orders only the encoders fencepost has itself seen complete before it: a path may enter a
+ * CPU-set vertex only from the starting encoder or from an earlier CPU set. Ordering that reaches a
+ * set through GPU edges first (x -> signal -> z, z complete before the set) is real, but fencepost does
+ * not pass a completion back to the work before it (audit R1, scenario 9), so the model does not claim
+ * it either. */
 static int reach(int from, int to)
 {
-    uint64_t seen[NW] = {0};
-    int stack[NV], n = 0;
+    uint64_t seen[NW] = {0}, cpu[NW] = {0};
+    int stack[NV], n = 0, from_node = from < 2 * MAXN ? from / 2 : -1;
+    for (int v = 2 * MAXN + MAXCB; v < NV; v++) cpu[v / 64] |= 1ull << (v % 64);
     if (from == to) return 1;
     stack[n++] = from; seen[from / 64] |= 1ull << (from % 64);
     while (n) {
         int a = stack[--n];
+        int may_enter_cpu = a >= 2 * MAXN + MAXCB || (a < 2 * MAXN && a / 2 == from_node);
         for (int w = 0; w < NW; w++) {
             uint64_t m = z_adj[a][w] & ~seen[w];
+            if (!may_enter_cpu) m &= ~cpu[w];
             seen[w] |= m;
             while (m) {
                 int b = w * 64 + __builtin_ctzll(m);
@@ -293,6 +516,48 @@ static int closed(const zcb *c)   /* committed, with everything before it on its
         if (z_cb[i].queue == c->queue && z_cb[i].pos < c->pos && !z_cb[i].dropped && !z_cb[i].committed) return 0;
     return 1;
 }
+static int cpuvtx(int k) { return 2 * MAXN + MAXCB + k; }
+
+/* What a command buffer's completion, or a CPU set, waits for: command buffers (bit i = z_cb[i]) and
+ * CPU sets (bit k = z_cpu[k]), transitively. Used to keep the wait graph acyclic, so nothing hangs:
+ * a command buffer runs after everything before it on its queue and after the signals and CPU sets it
+ * waits for; CPU set k happens after set k-1 and after its command buffers complete. */
+typedef struct { uint32_t cb, cpu; } zdep;
+static void dep_cpu(int k, zdep *d);
+static void dep_cb(int c, zdep *d)
+{
+    if (d->cb & (1u << c)) return;
+    d->cb |= 1u << c;
+    const zcb *C = &z_cb[c];
+    for (int i = 0; i < z_ncb; i++)
+        if (z_cb[i].queue == C->queue && z_cb[i].pos < C->pos && !z_cb[i].dropped) dep_cb(i, d);
+    for (int i = 0; i < C->nevw; i++) {
+        if (C->evw[i].cb >= 0) dep_cb(C->evw[i].cb, d);
+        else dep_cpu(C->evw[i].cpu, d);
+    }
+}
+static void dep_cpu(int k, zdep *d)
+{
+    if (d->cpu & (1u << k)) return;
+    d->cpu |= 1u << k;
+    if (k) dep_cpu(k - 1, d);
+    for (int i = 0; i < z_ncb; i++) if (z_cpu[k].need & (1u << i)) dep_cb(i, d);
+}
+/* every command buffer a CPU wait on c (or set k) waits for is committed, and every CPU set done */
+static int settled(zdep d)
+{
+    for (int i = 0; i < z_ncb; i++) if ((d.cb & (1u << i)) && !z_cb[i].committed && !z_cb[i].dropped) return 0;
+    for (int k = 0; k < z_ncpu; k++) if ((d.cpu & (1u << k)) && !z_cpu[k].set) return 0;
+    return 1;
+}
+static int needed(int c)   /* something waits for c's signal or completion: it must not be dropped */
+{
+    for (int i = 0; i < z_ncb; i++)
+        for (int j = 0; j < z_cb[i].nevw; j++) if (z_cb[i].evw[j].cb == c) return 1;
+    for (int k = 0; k < z_ncpu; k++) if (z_cpu[k].need & (1u << c)) return 1;
+    return 0;
+}
+
 /* x runs before y in their (shared) queue's execution order */
 static int before(const znode *x, const znode *y)
 {
@@ -313,15 +578,60 @@ static int add_wait(znode *y, int x, int b)   /* a fence wait on node x before s
 
 /* Order the new node y (last in z_node, already holding its accesses) against the program.
  * Returns 0 if y cannot be emitted at all (a declared barrier cannot be honoured). */
-static int plan(znode *y, int want_frag, int *new_evw)
+/* edges (x, F) -> signal of c for every live encoder x before it on its queue: the signal is encoded at
+ * commit, at the end of c, so it follows them whether or not c is committed yet */
+static void sig_edges(int c)
+{
+    for (int i = 0; i < z_nnode; i++)
+        if (z_node[i].alive && z_cb[z_node[i].cb].queue == z_cb[c].queue && z_cb[z_node[i].cb].pos <= z_cb[c].pos)
+            edge(vtx(i, 1), sigvtx(c));
+}
+static int cb_index(const zcb *c) { return (int)(c - z_cb); }
+
+/* Order y after command buffer X's encoders through a CPU set that waits for X to complete: y's command
+ * buffer waits for an unset CPU slot (reusing one it already waits for). 0 if that could deadlock. */
+static int cpu_order(znode *y, int X)
+{
+    zcb *C = &z_cb[y->cb];
+    int yi = (int)(y - z_node), ci = cb_index(C), k = -1, fresh = 0;
+    for (int i = 0; i < C->nevw; i++) if (C->evw[i].cb < 0 && !z_cpu[C->evw[i].cpu].set) k = C->evw[i].cpu;
+    if (k < 0) {
+        if (z_ncpu == MAXCPU || C->nevw == MAXEVW) return 0;
+        k = z_ncpu; fresh = 1;
+    }
+    zdep d = {0};
+    dep_cb(X, &d);
+    if (d.cpu >> k) return 0;                       /* X waits (maybe indirectly) for set k or a later one */
+    if (fresh) {
+        if (k) dep_cpu(k - 1, &d);
+        if (d.cb & (1u << ci)) return 0;            /* set k would wait for y's own command buffer */
+        z_cpu[k] = (zcpu){ ++z_cpuval, 0, 0 };
+        z_ncpu++;
+        if (k) edge(cpuvtx(k - 1), cpuvtx(k));
+        C->evw[C->nevw].cb = -1; C->evw[C->nevw].cpu = k; C->evw[C->nevw].early = 0; C->nevw++;
+        z_n_cpu_wait++;
+    }
+    z_cpu[k].need |= 1u << X;
+    for (int i = 0; i < z_nnode; i++)
+        if (z_node[i].alive && z_cb[z_node[i].cb].queue == z_cb[X].queue && z_cb[z_node[i].cb].pos <= z_cb[X].pos)
+            edge(vtx(i, 1), cpuvtx(k));
+    edge(cpuvtx(k), vtx(yi, 0));
+    return 1;
+}
+
+static int plan(znode *y, int want_frag, int *new_evw, int pref)
 {
     int yi = (int)(y - z_node);
     zcb *C = &z_cb[y->cb];
     int evw0 = C->nevw;
     edge(vtx(yi, 0), vtx(yi, 1));
-    for (int i = 0; i < C->nevw; i++) edge(sigvtx(C->evw[i].cb), vtx(yi, 0));
-    for (int i = 0; i < z_ncb; i++)   /* signals already committed further down this queue */
-        if (z_cb[i].queue == C->queue && z_cb[i].committed && z_cb[i].pos > C->pos) edge(vtx(yi, 1), sigvtx(i));
+    for (int i = 0; i < C->nevw; i++) edge(C->evw[i].cb >= 0 ? sigvtx(C->evw[i].cb) : cpuvtx(C->evw[i].cpu), vtx(yi, 0));
+    for (int i = 0; i < z_ncb; i++)   /* signals of this and later command buffers on this queue */
+        if (z_cb[i].queue == C->queue && !z_cb[i].dropped && z_cb[i].pos >= C->pos) edge(vtx(yi, 1), sigvtx(i));
+    for (int k = 0; k < z_ncpu; k++)  /* CPU sets that wait for this or a later command buffer on this queue */
+        for (int i = 0; i < z_ncb; i++)
+            if (!z_cpu[k].set && (z_cpu[k].need & (1u << i)) && z_cb[i].queue == C->queue && z_cb[i].pos >= C->pos)
+                edge(vtx(yi, 1), cpuvtx(k));
 
     /* declared barriers */
     int mark_pos = -1, mark_enc = 0, later_barrier = 0;
@@ -370,10 +680,29 @@ static int plan(znode *y, int want_frag, int *new_evw)
                     if (ya->sf == 1 && want_frag) z_n_weak_wait++;
                     if (xc == C) z_n_fence_same++; else z_n_fence_cross++;
                 } else {
-                    if (!closed(xc) || C->nevw == MAXEVW) { ok = 0; break; }
-                    C->evw[C->nevw++].cb = x->cb;
-                    edge(sigvtx(x->cb), vtx(yi, 0));
-                    z_n_event++;
+                    if (!(pref == 0 && z_cpu_on && cpu_order(y, x->cb))) {
+                        int T = x->cb;   /* pref 2: the signal of the last command buffer on x's queue instead */
+                        if (pref == 2 && z_early_on)
+                            for (int i = 0; i < z_ncb; i++)
+                                if (z_cb[i].queue == xc->queue && !z_cb[i].dropped && z_cb[i].pos > z_cb[T].pos) {
+                                    zdep e = {0};
+                                    dep_cb(i, &e);
+                                    if (!(e.cb & (1u << cb_index(C)))) T = i;
+                                }
+                        zdep d = {0};
+                        dep_cb(T, &d);
+                        int early = !closed(&z_cb[T]);
+                        /* a wait for a signal not yet committed (it will be: nothing drops a waited-for
+                         * command buffer, and drain commits everything); never one that waits for us */
+                        if (C->nevw == MAXEVW || (d.cb & (1u << cb_index(C))) || (early && !z_early_on)) {
+                            if (!(pref != 0 && z_cpu_on && cpu_order(y, x->cb))) { ok = 0; break; }
+                        } else {
+                            sig_edges(T);
+                            C->evw[C->nevw].cb = T; C->evw[C->nevw].cpu = -1; C->evw[C->nevw].early = early; C->nevw++;
+                            edge(sigvtx(T), vtx(yi, 0));
+                            if (early) z_n_early++; else z_n_event++;
+                        }
+                    }
                 }
                 if (!reach(vtx(xi, xa->sl), vtx(yi, ya->sf))) { fprintf(stderr, "fuzz_races: MODEL BUG: wait did not order\n%s", z_prog); abort(); }
             }
@@ -465,6 +794,7 @@ static void op_encoder(input *in, int ci, int kind)
     o.label = (int)take(in, 2); o.exempt = take(in, 8) == 0;
     o.upd_both = (int)take(in, 2); o.wait_both = (int)take(in, 2);
     int want_frag = take(in, 3) == 0;
+    int pref = (int)take(in, 3);   /* 0: order cross-queue conflicts through a CPU set first */
     y->exempt = o.exempt;
     zacc a_att_rd = {0}, a_att_wr = {0}, a_use = {0}, a_bind = {0}, a_disp = {0}, a_decl = {0}, a_src = {0}, a_dst = {0};
     if (kind == K_RENDER) {
@@ -547,15 +877,23 @@ static void op_encoder(input *in, int ci, int kind)
 
     int evw0 = 0;
     z_nnode++;
-    if (!plan(y, want_frag, &evw0)) { z_nnode--; z_n_abandoned++; return; }
+    if (!plan(y, want_frag, &evw0, pref)) { z_nnode--; z_n_abandoned++; return; }
     /* which operations survived: all of an operation's untracked accesses must still be there */
 #define KEPT(a) (!(a).rw || tracked((a).res) || has(y, &(a)))
     int self = z_nnode - 1;
     C->nenc++;
     z_encoders++;
     for (int i = evw0; i < C->nevw; i++) {
+        if (C->evw[i].cb < 0) {
+            zcpu *k = &z_cpu[C->evw[i].cpu];
+            [C->cb encodeWaitForEvent:z_cpuev value:k->val];
+            prog("  cb%d encodeWaitForEvent cpu value %llu (CPU set %d)\n", ci, (unsigned long long)k->val, C->evw[i].cpu);
+            continue;
+        }
         zcb *s = &z_cb[C->evw[i].cb];
-        if (z_mutate == MUT_EVENT) { z_n_mutated++; prog("  cb%d (MUTANT: wait for event of cb%d skipped)\n", ci, C->evw[i].cb); continue; }
+        if (z_mutate == MUT_EVENT || (z_mutate == MUT_EARLY_WAIT && C->evw[i].early)) {
+            z_n_mutated++; prog("  cb%d (MUTANT: wait for event of cb%d skipped)\n", ci, C->evw[i].cb); continue;
+        }
         [C->cb encodeWaitForEvent:z_event[s->queue] value:s->sigval];
         prog("  cb%d encodeWaitForEvent ev%d value %llu (signal of cb%d)\n", ci, s->queue, (unsigned long long)s->sigval, C->evw[i].cb);
     }
@@ -656,6 +994,10 @@ static void op_commit(int ci)
     zcb *C = &z_cb[ci];
     if (C->committed || C->dropped) return;
     [C->cb encodeSignalEvent:z_event[C->queue] value:C->sigval];
+    pthread_mutex_lock(&g_lock);
+    fp_cb *fc = cb_find_open((void *)C->cb);
+    C->fpuid = fc ? fc->uid : 0;
+    pthread_mutex_unlock(&g_lock);
     [C->cb commit];
     C->committed = C->enqueued = 1;
     prog("  cb%d signal ev%d value %llu; commit\n", ci, C->queue, (unsigned long long)C->sigval);
@@ -665,14 +1007,55 @@ static void op_commit(int ci)
     }
 }
 
+/* c completed, and fencepost has run its completion handler: done_tick is set on its encoders */
+static void wait_seen(int c)
+{
+    [z_cb[c].cb waitUntilCompleted];
+    for (int spins = 0;; spins++) {
+        int done = 1;
+        pthread_mutex_lock(&g_lock);
+        fp_cb *fc = cb_get(z_cb[c].fpuid);
+        if (fc)
+            for (int i = 0; done && i < fc->nit; i++) {
+                fp_node *n = fc->it[i].type == 0 ? node_get(fc->it[i].uid) : NULL;
+                if (n && !n->done_tick) done = 0;
+            }
+        pthread_mutex_unlock(&g_lock);
+        if (done) return;
+        if (spins > 100000) { fprintf(stderr, "fuzz_races: fencepost never saw cb%d complete\n%s", c, z_prog); abort(); }
+        usleep(50);
+    }
+}
+
+/* CPU set k: after every command buffer it needs (and everything before each on its queue) is
+ * complete and seen complete. Every one of them is committed (settled() or drain). */
+static void cpu_set(int k)
+{
+    zcpu *K = &z_cpu[k];
+    if (z_mutate == MUT_CPU_SET) { z_n_mutated++; prog("  (MUTANT: CPU set %d without waiting)\n", k); }
+    else
+        for (int i = 0; i < z_ncb; i++) {
+            if (!(K->need & (1u << i))) continue;
+            for (int j = 0; j < z_ncb; j++)
+                if (z_cb[j].queue == z_cb[i].queue && z_cb[j].pos <= z_cb[i].pos && !z_cb[j].dropped) wait_seen(j);
+        }
+    z_cpuev.signaledValue = K->val;
+    K->set = 1;
+    z_n_cpu_sets++;
+    prog("  CPU set %d: value %llu\n", k, (unsigned long long)K->val);
+}
+
 /* Commit everything, let it finish, and wait until fencepost has seen every completion: from here
  * on fencepost orders all of it before anything committed later, so the model starts afresh. */
 static void drain(int final)
 {
     for (int i = 0; i < z_ncb; i++) op_commit(i);
-    if (z_mutate == MUT_DRAIN && !final) { z_n_mutated++; prog("  (MUTANT: drain skipped)\n"); }
-    else {
+    if (z_mutate == MUT_DRAIN && !final) {
+        z_n_mutated++; prog("  (MUTANT: drain skipped)\n");
+        for (int k = 0; k < z_ncpu; k++) if (!z_cpu[k].set) { z_cpuev.signaledValue = z_cpu[k].val; z_cpu[k].set = 1; }
+    } else {
         open_gate();
+        for (int k = 0; k < z_ncpu; k++) if (!z_cpu[k].set) cpu_set(k);
         for (id<MTLCommandBuffer> cb in z_all) [cb waitUntilCompleted];
         for (int spins = 0;; spins++) {
             pthread_mutex_lock(&g_lock);
@@ -688,7 +1071,7 @@ static void drain(int final)
         z_gated = 0;
     }
     z_n_drains++;
-    z_nnode = 0; z_ncb = 0; z_npos[0] = z_npos[1] = 0;
+    z_nnode = 0; z_ncb = 0; z_npos[0] = z_npos[1] = 0; z_ncpu = 0;
     memset(z_adj, 0, sizeof z_adj);
 }
 
@@ -712,9 +1095,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         z_inputs++;
         unsigned flags = take(&in, 256);
         int gating = !z_nogate && (flags & 3) != 0;   /* three inputs in four hold the queues in flight */
+        z_early_on = (flags & 4) != 0;                 /* waits committed before their signal */
+        z_cpu_on = (flags & 8) != 0;                   /* waits released by a CPU set */
 
         for (int op = 0; op < MAXOPS && in.n; op++) {
-            unsigned kind = take(&in, 16);
+            unsigned kind = take(&in, 17);
             int open[MAXCB], nopen = 0;
             for (int i = 0; i < z_ncb; i++) if (!z_cb[i].committed && !z_cb[i].dropped) open[nopen++] = i;
             if (kind == 0 || nopen == 0) {                      /* new command buffer */
@@ -767,12 +1152,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
             case 13: {                                          /* CPU wait on a finished-for-sure command buffer */
                 int cand[MAXCB], n = 0;
-                for (int i = 0; i < z_ncb; i++) if (closed(&z_cb[i]) && !z_cb[i].rawdone) cand[n++] = i;
+                for (int i = 0; i < z_ncb; i++) {
+                    zdep d = {0};
+                    if (!closed(&z_cb[i]) || z_cb[i].rawdone) continue;
+                    dep_cb(i, &d);
+                    if (settled(d)) cand[n++] = i;   /* nothing it waits for is still uncommitted or unset */
+                }
                 if (!n) break;
                 int w = cand[take(&in, (unsigned)n)];
                 open_gate();
                 if (take(&in, 4) == 0) { [z_cb[w].cb waitUntilScheduled]; prog("  cb%d waitUntilScheduled\n", w); break; }
-                [z_cb[w].cb waitUntilCompleted];
+                wait_seen(w);   /* waitUntilCompleted, then until fencepost's completion handler ran */
                 prog("  cb%d waitUntilCompleted\n", w);
                 /* Completed command buffers before it on its queue are complete too. */
                 for (int i = 0; i < z_ncb; i++)
@@ -784,7 +1174,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 fencepost_frame(C->cb); prog("  cb%d frame\n", ci);
                 break;
             case 15:
-                if (!C->enqueued && take(&in, 2)) {             /* drop a command buffer that has no place in the queue yet */
+                if (!C->enqueued && take(&in, 2) && !needed(ci)) {   /* drop a command buffer that has no place in the queue yet */
                     for (int i = 0; i < z_nnode; i++) if (z_node[i].cb == ci && z_node[i].alive) { z_node[i].alive = 0; z_n_dropped_enc++; }
                     C->dropped = 1; C->nbar = 0;
                     [z_all removeObject:C->cb];
@@ -792,6 +1182,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                     prog("  cb%d dropped\n", ci);
                 } else if (!C->enqueued) { [C->cb enqueue]; C->enqueued = 1; prog("  cb%d enqueue\n", ci); }
                 break;
+            case 16: {                                          /* the next CPU set, once it can happen */
+                int k = 0;
+                while (k < z_ncpu && z_cpu[k].set) k++;
+                if (k == z_ncpu) break;
+                zdep d = {0};
+                dep_cpu(k, &d);
+                d.cpu &= ~(1u << k);
+                if (!settled(d)) break;
+                open_gate();
+                cpu_set(k);
+                break;
+            }
             }
         }
         drain(1);
