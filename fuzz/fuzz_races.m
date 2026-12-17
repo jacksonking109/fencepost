@@ -142,7 +142,7 @@ static void z_summary(void)
 }
 
 /* Fixed, correctly synchronised programs outside the generator's rules (Z_RACES_SCENARIO=n), found by
- * reading the detector. Each prints the counter deltas; all should be 0 except scenarios 5, 8, 11 and 14 (real races).
+ * reading the detector. Each prints the counter deltas; all should be 0 except scenarios 5, 8, 11, 14, 15 and 17 (real races).
  * 1: a consumer waits for an event before the signal is committed (as fptest's "wait committed before
  *    the signal"), and the producer P, earlier on the signalling queue, completes before the signal's
  *    command buffer S is committed. Y runs after S, S after P.
@@ -155,7 +155,8 @@ static void z_summary(void)
  * 7: as 3, but Y is committed and held behind an uncommitted command buffer on its queue when the CPU
  *    sets the value, so fencepost has not phased it yet: want 0.
  * 8: the CPU has set the value before P, with a GPU signal of the same value after it, is committed; Y
- *    waits for that value, so it runs while P is held: a real race, want +1.
+ *    waits for that value, so nothing orders it against P: want +1. (Had the CPU waited for Y to
+ *    complete before releasing P, that completion would order them: 0.)
  * 9-14: the read-only audit's candidates, expected counts fixed before running them:
  *  9 (R1): A waits for P's mid-buffer signal and completes; B, committed after, reads P's target while
  *     P's buffer is held after the signal. P ran before the signal, so before A, so before B: want 0.
@@ -166,7 +167,12 @@ static void z_summary(void)
  * 12 (R3): the signal follows the producer by 1,100 empty encoders: want 0.
  * 13 (R5): the satisfying value is one of 65 signals, rotated out of history: want 0 (or possible).
  * 14 (R6): 520 chained readers push an unordered gated reader out of the capped shadow list before a
- *     write that conflicts with it: want +1. */
+ *     write that conflicts with it: want +1.
+ * 15 (R4, as the audit wrote it): Q's signal of 2 is held behind the gate; the CPU sets 1, which
+ *     releases W at once: want +1.
+ * 16: control, the pipelined shape: P, signal 1, more work, signal 2 on one queue; W waits 1: want 0.
+ * 17: a tie: gated P's queue signals 1, another queue signals 1 bare; either may release W: want +1.
+ * 18: control for an edge group: both possible releasers of value 1 follow P: want 0. */
 static void z_wait_inflight(long want)
 {
     for (int spins = 0; spins < 100000; spins++) {
@@ -259,6 +265,62 @@ static void z_scenario(int which)
                 zcomp(w, t, MTLResourceUsageRead);
                 [w commit];
                 gate.signaledValue = 1;
+            } else if (which == 15) {          /* R4 as the audit wrote it: higher GPU signal pending, CPU sets lower */
+                id<MTLCommandBuffer> a = [z_q[0] commandBuffer];
+                [a encodeWaitForEvent:gate value:1];
+                zcomp(a, t, MTLResourceUsageWrite);
+                [a encodeSignalEvent:ev value:2];
+                [a commit];
+                id<MTLCommandBuffer> b = [z_q[1] commandBuffer];
+                [b encodeWaitForEvent:ev value:1];
+                zcomp(b, t, MTLResourceUsageRead);
+                [b commit];
+                ev.signaledValue = 1;            /* releases W; nothing orders it against Q */
+                gate.signaledValue = 1;
+            } else if (which == 16) {          /* control: pipelined signals N and N+1 after P, W waits N */
+                id<MTLCommandBuffer> a = [z_q[0] commandBuffer];
+                [a encodeWaitForEvent:gate value:1];
+                zcomp(a, t, MTLResourceUsageWrite);
+                [a encodeSignalEvent:ev value:1];
+                zcomp(a, u, MTLResourceUsageRead);
+                [a encodeSignalEvent:ev value:2];
+                [a commit];
+                id<MTLCommandBuffer> w = [z_q[1] commandBuffer];
+                [w encodeWaitForEvent:ev value:1];
+                zcomp(w, t, MTLResourceUsageRead);
+                [w commit];
+                gate.signaledValue = 1;
+            } else if (which == 17) {          /* tie: value 1 from gated P's queue and, bare, from another */
+                id<MTLCommandBuffer> a = [z_q[0] commandBuffer];
+                [a encodeWaitForEvent:gate value:1];
+                zcomp(a, t, MTLResourceUsageWrite);
+                [a encodeSignalEvent:ev value:1];
+                [a commit];
+                id<MTLCommandBuffer> c = [q2 commandBuffer];
+                [c encodeSignalEvent:ev value:1];
+                [c commit];
+                id<MTLCommandBuffer> w = [z_q[1] commandBuffer];
+                [w encodeWaitForEvent:ev value:1];
+                zcomp(w, t, MTLResourceUsageRead);
+                [w commit];
+                gate.signaledValue = 1;
+            } else if (which == 18) {          /* control: both possible releasers follow P */
+                id<MTLSharedEvent> e2 = [z_dev newSharedEvent];
+                id<MTLCommandBuffer> a = [z_q[0] commandBuffer];
+                [a encodeWaitForEvent:gate value:1];
+                zcomp(a, t, MTLResourceUsageWrite);
+                [a encodeSignalEvent:e2 value:1];
+                [a encodeSignalEvent:ev value:1];
+                [a commit];
+                id<MTLCommandBuffer> c = [q2 commandBuffer];
+                [c encodeWaitForEvent:e2 value:1];
+                [c encodeSignalEvent:ev value:1];
+                [c commit];
+                id<MTLCommandBuffer> w = [z_q[1] commandBuffer];
+                [w encodeWaitForEvent:ev value:1];
+                zcomp(w, t, MTLResourceUsageRead);
+                [w commit];
+                gate.signaledValue = 1;
             } else if (which == 14) {          /* R6: shadow list cap (FP_ENTCAP) evicts an unordered reader */
                 id<MTLCommandBuffer> r0 = [z_q[0] commandBuffer];
                 [r0 encodeWaitForEvent:gate value:1];
@@ -304,8 +366,7 @@ static void z_scenario(int which)
             [c useResource:t usage:MTLResourceUsageRead];
             [c endEncoding];
             [y commit];
-            [y waitUntilCompleted];              /* proves Y ran before P */
-            gate.signaledValue = 1;
+            gate.signaledValue = 1;              /* P runs; nothing orders Y against it */
             [p waitUntilCompleted];
             z_wait_inflight(0);
             goto done;

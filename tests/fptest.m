@@ -380,6 +380,33 @@ int main(void)
             check("event signal 1,100 encoders after the producer", 0, 0);
         }
 
+        /* Which signal releases a wait. An event's value only rises, so the lowest satisfying value
+         * is reached first, whichever was committed first; the CPU value counts too. */
+        {
+            id<MTLCommandQueue> qa = [dev newCommandQueue], qb = [dev newCommandQueue], qc = [dev newCommandQueue];
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            a = newcb(qb, 0); [a encodeWaitForEvent:ev value:1]; cuse(a, t, MTLResourceUsageWrite, nil, nil);
+            [a encodeSignalEvent:ev value:2]; [a commit];
+            b = newcb(qc, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
+            a = newcb(qa, 0); [a encodeSignalEvent:ev value:1]; [a commit];
+            check("two waits released by the same signal; a higher one committed first", 1, 0);
+
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            ev.signaledValue = 1;
+            a = newcb(qa, 1); rclear(a, t, nil, 0, nil, 0); [a encodeSignalEvent:ev value:1]; [a commit];
+            b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
+            check("the CPU set the waited value before the GPU signal was committed", 1, 0);
+
+            id<MTLSharedEvent> e2 = [dev newSharedEvent];
+            id<MTLCommandQueue> qd = [dev newCommandQueue], qe = [dev newCommandQueue], qf = [dev newCommandQueue];
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            a = newcb(qd, 1); rclear(a, t, nil, 0, nil, 0);
+            [a encodeSignalEvent:e2 value:1]; [a encodeSignalEvent:ev value:1]; [a commit];
+            b = newcb(qe, 0); [b encodeWaitForEvent:e2 value:1]; [b encodeSignalEvent:ev value:1]; [b commit];
+            b = newcb(qf, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
+            check("either of two signals may release the wait; both follow the producer", 0, 0);
+        }
+
         /* The consumer's own signal is behind its wait. The independent
          * producer is committed immediately, with no CPU wait in between. */
         t = tex(1, 1); ev = [dev newSharedEvent];

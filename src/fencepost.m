@@ -109,7 +109,7 @@ typedef struct {
     char label[96];
 } fp_store_description;
 
-typedef struct { uint64_t src; uint8_t after, before; } fp_edge;
+typedef struct { uint64_t src; uint8_t after, before, group; } fp_edge;   /* group: see ready() */
 typedef struct { void *ev; uint64_t val, queue_seq; uint8_t before; uint64_t ticket; } fp_evwait;
 typedef struct { void *f; uint64_t src; uint8_t st; } fp_fwait;
 typedef struct { void *f; uint8_t st; } fp_fupd;
@@ -138,7 +138,8 @@ typedef struct fp_node {
     uint64_t uid, aseq;             /* aseq: analysis order, 0 = not analysed yet */
     uint64_t cb_uid, commit_tick, done_tick, pend_since;
     uint64_t order_tick;            /* latest commit or release tick of this node and everything ordered before it */
-    uint64_t release_tick;          /* tick of the CPU set that released one of its event waits, 0 = none */
+    uint64_t release_tick;          /* work completed before this tick is ordered before the node's released waits */
+    uint8_t ngroup;                 /* event waits bound to several possible signals (edge groups) */
     int kind, state, idx;           /* state: 1 encoding, 2 ended, 3 committed, 4 analysed */
     _Atomic uint64_t open_uid;      /* nonzero while an encoder owns the slot */
     uint8_t uncertain, exempt, mtl4, mtl4_drawn;   /* mtl4_drawn: a draw or dispatch was encoded */
@@ -204,7 +205,8 @@ typedef struct { fp_acc a; uint64_t uid, aseq; } fp_ent;
 typedef struct { void *key; fp_ent *w; int nw, cw; fp_ent *r; int nr, cr; } fp_obj;   /* writes (incl. may-write) and pure reads */
 typedef struct {
     int known, gpu;
-    uint64_t cpu_max, cpu_tick, nh, rotated_max;   /* cpu_tick: g_tick taken just before the set that raised cpu_max */
+    uint64_t cpu_max, nh, rotated_max;
+    struct { uint64_t val, tick; } cs[8]; uint64_t ncs;   /* CPU sets that raised cpu_max, with the g_tick taken before each */
     struct { uint64_t val, uid; } h[FP_EVHIST];
 } fp_ev;
 
@@ -436,7 +438,7 @@ static fp_node *node_new(int kind)   /* lock held */
     memset(n->mtl4_first, 0, sizeof n->mtl4_first);
     memset(n->mtl4_last, 0, sizeof n->mtl4_last);
     if (n->uid && n->state && n->state < 4) g_st[ST_LOST]++;
-    n->uid = uid; n->aseq = 0; n->cb_uid = 0; n->commit_tick = 0; n->done_tick = 0; n->pend_since = 0; n->order_tick = 0; n->release_tick = 0;
+    n->uid = uid; n->aseq = 0; n->cb_uid = 0; n->commit_tick = 0; n->done_tick = 0; n->pend_since = 0; n->order_tick = 0; n->release_tick = 0; n->ngroup = 0;
     n->kind = kind; n->state = 1; n->idx = 0; n->uncertain = 0; n->exempt = 0; n->label[0] = 0;
     n->mtl4 = 0; n->mtl4_drawn = 0; n->mtl4_has_attachment = n->mtl4_render_options = 0;
     n->req_q = NULL; n->req_mark = 0; n->bar_cb = 0; n->bar_idx = 0;
@@ -3399,6 +3401,7 @@ static void analyse(fp_node *y)   /* lock held; every edge source is analysed or
     y->order_tick = MAX(y->commit_tick, y->release_tick);
     for (int i = 0; i < y->ned; i++) {
         const fp_edge *e = &y->ed[i];
+        if (e->group) continue;   /* below */
         fp_node *x = node_get(e->src);
         if (!x || !x->aseq || x->aseq >= y->aseq) continue;
         if (x->order_tick > y->order_tick) y->order_tick = x->order_tick;
@@ -3409,6 +3412,30 @@ static void analyse(fp_node *y)   /* lock held; every edge source is analysed or
         bit_set(t, 2 * d);
         if (e->after) bit_set(t, 2 * d + 1);
         if (x->ned) bits_or_shift(t, &node_ancestors(x)[e->after], 2 * d);
+    }
+    /* An edge group: a wait any of several signals may release. y is ordered after what precedes
+     * all of them, so intersect what each would order (a member outside the window, or gone,
+     * orders nothing that is in it). ready() has already folded their ticks into release_tick. */
+    for (int g = 1; g <= y->ngroup; g++) {
+        fp_bits both, one;
+        int first = 1, before = 0;
+        for (int i = 0; i < y->ned; i++) {
+            const fp_edge *e = &y->ed[i];
+            if (e->group != g) continue;
+            before = e->before;
+            memset(&one, 0, sizeof one);
+            fp_node *x = node_get(e->src);
+            uint64_t d = x && x->aseq && x->aseq < y->aseq ? y->aseq - x->aseq : FP_W;
+            if (d < FP_W) {
+                bit_set(&one, 2 * d);
+                if (e->after) bit_set(&one, 2 * d + 1);
+                if (x->ned) bits_or_shift(&one, &node_ancestors(x)[e->after], 2 * d);
+            }
+            if (first) both = one;
+            else for (int k = 0; k < FP_WORDS; k++) both.w[k] &= one.w[k];
+            first = 0;
+        }
+        if (!first) for (int k = 0; k < FP_WORDS; k++) anc[before].w[k] |= both.w[k];
     }
     if (y->ned) {   /* fragment work starts after vertex work */
         for (int i = 0; i < FP_WORDS; i++) anc[1].w[i] |= anc[0].w[i];
@@ -3461,6 +3488,44 @@ static fp_node *first_event_signal(const fp_ev *ev, const fp_queue *queue, fp_ev
     return NULL;
 }
 
+/* The signals that may release a wait: for each signalling queue, its first signal (in queue order) of
+ * a high enough value. Which one does is a runtime fact, so ready() keeps them all. *gone when a
+ * possible one's record is lost (rotated out of the history, or its node recycled). */
+static int event_candidates(const fp_ev *ev, const fp_queue *queue, fp_evwait wait,
+                            fp_node **out, uint64_t *val, int *gone)
+{
+    int n = 0;
+    *gone = 0;
+    if (!ev || !ev->known) return 0;
+    uint64_t first = ev->nh > FP_EVHIST ? ev->nh - FP_EVHIST : 0;
+    if (first && ev->rotated_max >= wait.val) { *gone = 1; return 0; }
+    for (uint64_t k = first; k < ev->nh; k++) {
+        if (ev->h[k % FP_EVHIST].val < wait.val) continue;
+        fp_node *s = node_get(ev->h[k % FP_EVHIST].uid);
+        if (!s) { *gone = 1; return 0; }
+        if (s->req_q == queue && s->queue_seq >= wait.queue_seq) continue;   /* behind the wait itself */
+        int seen = 0;
+        for (int i = 0; i < n; i++) if (out[i]->req_q == s->req_q) seen = 1;   /* an earlier one on its queue runs first */
+        if (!seen && n < FP_MAXQ) { out[n] = s; val[n] = ev->h[k % FP_EVHIST].val; n++; }
+    }
+    return n;
+}
+
+/* The first CPU set that reached v: the g_tick taken before it, and the value it set. 0 and v if that
+ * set is no longer recorded. */
+static uint64_t cpu_set_tick(const fp_ev *ev, uint64_t v, uint64_t *val)
+{
+    uint64_t first = ev->ncs > 8 ? ev->ncs - 8 : 0;
+    *val = v;
+    for (uint64_t k = first; k < ev->ncs; k++)
+        if (ev->cs[k % 8].val >= v) {
+            if (k == first && first) return 0;
+            *val = ev->cs[k % 8].val;
+            return ev->cs[k % 8].tick;
+        }
+    return 0;
+}
+
 /* force 1 clears waits with no candidate, leaving pending signal dependencies
  * for another analysis pass. Force 2 is the final fallback. */
 static int ready(fp_node *n, int force)
@@ -3473,23 +3538,70 @@ static int ready(fp_node *n, int force)
         if (!ev) g_st[ST_EVENT_LOOKUP_MISSES]++;
         if (!ev || !ev->known) done = 1;   /* event made outside our view (e.g. from a mach port): CPU-side */
         else {
-            int gone;
-            fp_node *signal = first_event_signal(ev, n->req_q, w, &gone);
-            int pending_signal = signal && !signal->aseq;
+            /* Candidates: each queue's first satisfying signal, and the CPU value if it already
+             * satisfies the wait. A candidate that cannot have released it goes: another had
+             * finished, or the CPU had set the value, before it was committed. */
+            fp_node *cand[FP_MAXQ]; uint64_t cval[FP_MAXQ];
+            int gone, nc = event_candidates(ev, n->req_q, w, cand, cval, &gone), pending = 0;
+            int cpu = !gone && ev->cpu_max >= w.val;
+            uint64_t cpu_v = w.val, cpu_t = cpu ? cpu_set_tick(ev, w.val, &cpu_v) : 0;
+            /* Once the waiter has completed, its releaser was committed (or set) before that. */
+            uint64_t horizon = n->done_tick;
+            if (horizon && cpu_t > horizon) cpu = 0;
             if (gone) {
                 g_st[ST_EVENT_UNKNOWN_SIGNALS]++;
                 done = 1;
+            } else if (nc || cpu) {
+                int keep[FP_MAXQ], nk = 0;
+                for (int a = 0; a < nc; a++) {
+                    int later = (cpu && cpu_t < cand[a]->commit_tick) ||
+                                (horizon && cand[a]->commit_tick > horizon);
+                    for (int b = 0; !later && b < nc; b++)
+                        later = b != a && cand[b]->done_tick && cand[b]->done_tick < cand[a]->commit_tick;
+                    if (!later) keep[nk++] = a;
+                }
+                for (int b = 0; cpu && b < nk; b++)
+                    if (cand[keep[b]]->done_tick && cand[keep[b]]->done_tick < cpu_t) cpu = 0;
+                /* An event's value only rises (README), so of these the lowest value is reached first. */
+                uint64_t low = cpu ? cpu_v : UINT64_MAX;
+                for (int b = 0; b < nk; b++) low = MIN(low, cval[keep[b]]);
+                if (cpu && cpu_v > low) cpu = 0;
+                int nl = 0;
+                for (int b = 0; b < nk; b++) if (cval[keep[b]] == low) keep[nl++] = keep[b];
+                nk = nl;
+                int exact = low == w.val, finished = cpu || horizon;
+                for (int b = 0; b < nk; b++) {
+                    fp_node *sig = cand[keep[b]];
+                    if (!sig->aseq) pending = 1;
+                    if (sig->done_tick) finished = 1;
+                    if (cval[keep[b]] == w.val) exact = 1;
+                }
+                int late = force == 2 || g_tick - n->pend_since > FP_PEND_TIMEOUT;
+                /* Only higher values so far, none of them run: a lower one may yet be signalled, and
+                 * it would run first. Wait for it, for one of them to finish, or for the CPU. */
+                if ((nk || cpu) && !pending && (exact || finished || force || late)) {
+                    done = 1;
+                    if (nk == 1 && !cpu) {
+                        fp_edge e = { cand[keep[0]]->uid, 1, w.before, 0 };
+                        PUSH(n->ed, n->ned, n->ced, e);
+                    } else {
+                        /* Several possible releasers: y is ordered only after what precedes all of
+                         * them (analyse() intersects an edge group's ancestors), and only work that
+                         * completed before the earliest of them counts as done before it. */
+                        uint64_t t = cpu ? cpu_t : UINT64_MAX;
+                        for (int b = 0; b < nk; b++) t = MIN(t, cand[keep[b]]->order_tick);
+                        if (t > n->release_tick) n->release_tick = t;
+                        if (!cpu && n->ngroup < 255) {
+                            uint8_t g = ++n->ngroup;
+                            for (int b = 0; b < nk; b++) {
+                                fp_edge e = { cand[keep[b]]->uid, 1, w.before, g };
+                                PUSH(n->ed, n->ned, n->ced, e);
+                            }
+                        }
+                    }
+                }
             }
-            if (signal && !pending_signal) {
-                fp_edge e = { signal->uid, 1, w.before };
-                PUSH(n->ed, n->ned, n->ced, e);
-                done = 1;
-            }
-            if (!done && !pending_signal && ev->cpu_max >= w.val) {   /* released by a CPU set */
-                done = 1;
-                if (ev->cpu_tick > n->release_tick) n->release_tick = ev->cpu_tick;
-            }
-            if (!done && (force == 2 || (force && !pending_signal) || g_tick - n->pend_since > FP_PEND_TIMEOUT)) {
+            if (!done && (force == 2 || (force && !pending) || g_tick - n->pend_since > FP_PEND_TIMEOUT)) {
                 if (ev->gpu) { n->uncertain = 1; g_st[ST_UNCERTAIN]++; }
                 if (!force) g_st[ST_TIMEOUTS]++;
                 done = 1;
@@ -3577,7 +3689,7 @@ static fp_node *phase_signal(fp_queue *q, uint64_t cb_uid, uint64_t tick, fp_ite
     for (uint64_t k = first; !q->mtl4 && k < q->nrecent; k++) {
         fp_node *p = node_get(q->recent[k % FP_QRING]);
         if (!p || (p->done_tick && p->done_tick < tick)) continue;
-        fp_edge e = { p->uid, 1, 0 };
+        fp_edge e = { p->uid, 1, 0, 0 };
         PUSH(n->ed, n->ned, n->ced, e);
     }
     fp_ev *ev = ev_get(it->ev);
@@ -3647,7 +3759,7 @@ static void phase1(fp_cb *c, fp_node **suspended)
                 int s = fence_slot(n->fw[k].f, 0);
                 n->fw[k].src = s >= 0 ? g_fence[s].uid : 0;
                 if (s >= 0 && g_fence[s].uid) {
-                    fp_edge e = { g_fence[s].uid, g_fence[s].after, n->fw[k].st };
+                    fp_edge e = { g_fence[s].uid, g_fence[s].after, n->fw[k].st, 0 };
                     PUSH(n->ed, n->ned, n->ced, e);
                 }
             }
@@ -3740,6 +3852,7 @@ static void cb_done(uint64_t uid, fp_trace_cb *trace, id<MTLCommandBuffer> b, ui
     pthread_mutex_lock(&g_lock);
     g_inflight--;
     cb_mark_done(uid);
+    if (g_npend) process_pending(0);   /* waits deferred until a releasing signal ran */
     if ((g_capture_on & CAP_GPU_ERROR) && status == MTLCommandBufferStatusError)
         capture_request("gpu-error");
     if (trace) trace_cb_completed(trace, start, end, error, calibration);
@@ -6992,6 +7105,7 @@ static void mtl4_completed(fp_mtl4_submission *submission, id<MTL4CommitFeedback
         mtl4_retire_signals(submission->queue, submission->signal_limit);
         mtl4_retire_waits(submission->queue, submission->wait_limit);
     }
+    if (g_npend) process_pending(0);   /* waits deferred until a releasing signal ran */
     if (trace) {
         if (!failed && start > 0 && end >= start && end <= (double)trace_clock() / 1e9 + 1) {
             trace->gpu_start = (uint64_t)(start * 1e9);
@@ -7359,8 +7473,10 @@ static void h_ev_set(id self, SEL _cmd, uint64_t v)
     if (!owner) return;
     pthread_mutex_lock(&g_lock);
     if (v > owner->history.cpu_max) {
-        owner->history.cpu_max = v;
-        owner->history.cpu_tick = tick;   /* ready() gives the waits this releases this tick */
+        fp_ev *ev = &owner->history;
+        ev->cpu_max = v;
+        ev->cs[ev->ncs % 8].val = v; ev->cs[ev->ncs % 8].tick = tick;   /* ready() gives the waits this releases this tick */
+        ev->ncs++;
         process_pending(0);
     }
     pthread_mutex_unlock(&g_lock);

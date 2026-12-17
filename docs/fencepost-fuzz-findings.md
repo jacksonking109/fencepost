@@ -344,13 +344,40 @@ Two open questions about Metal itself decide further cases. Does a blocked event
 command buffers on the queue? Does an enqueued-later buffer start only after its predecessor is
 committed? Both are listed in the audit and not tested.
 
-None of 8–13 is fixed. Each changes what the detector treats as ordered, so each needs Jackson's
-decision.
+Jackson approved fixing R1–R4 (R5 and R6 left open).
+
+**R3 fixed (92fa84f).** Barrier lookback and queue-order checks use an `FP_W`-sized ring (`FP_QRING`)
+instead of the last `FP_QRECENT` encoders. Scenario 12 now gives 0, and fptest has the 1,100-encoder case.
+
+**R2 and R4 fixed (one change).** A shared event's value only rises, so the lowest value that
+satisfies a wait is the one that releases it. `ready()` now collects candidates instead of binding the
+first satisfying signal in history:
+- the candidates are each queue's first satisfying signal, plus the CPU value if it already satisfies
+  the wait (the CPU's set history keeps the last 8 sets, with the g_tick taken before each);
+- a candidate goes if another had finished, or the CPU had set the value, before it was committed;
+- once the waiter itself has completed, candidates committed after that go too;
+- of the rest, the lowest value wins;
+- with a single GPU winner the wait binds as before; with several, or a CPU winner, the node gets
+  `release_tick` = the earliest of them, plus an edge group whose ancestors `analyse()` intersects.
+
+A wait whose only candidates carry higher values, none of them run, is deferred: a lower signal could
+still come and would run first. Completions now re-run `process_pending` when something is deferred.
+Without that, and without the waiter-completed rule, the Metal 4 many-waits test (one signal of 40,
+waits for 1–40) never analysed its render encoders: a Metal 4 signal only counts as finished when a
+later submission on its queue completes.
+
+Results: scenarios 8, 11, 15 (R4 recipe) and 17 (tie) flip from 0 to +1, and controls 16 and 18 stay
+0. fptest has 51 checks; the old detector fails the two new race cases. The README suite passes on both
+slices, and a 3-minute oracle run gives VIOLATIONS 0. Trade-off: a wait released only by a higher value
+stays unanalysed until that signal or the waiter finishes. If the process exits first, it is never
+judged (the old code bound it at once).
+
+R1 is next.
 
 ## Still to do
 - Race-detector oracle: done for Metal 3 (sections 5 and 7). Left out: shared fences with several
   updaters, parallel render encoders, Metal 4 (including the Metal 4 twins of 5a and 5c, queue-level
   waits, unexamined).
-- Audit findings 8–13 (section 7): decide and fix, one at a time, each with its scenario as acceptance.
+- Audit findings (section 7): R1 next; R5 and R6 not approved.
 - The Metal 4 path (mtl4test/mtl4races operations) in the generator.
 - Optional: `tools/fencepost-compare.py` with atheris.
