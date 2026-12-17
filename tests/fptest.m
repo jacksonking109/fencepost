@@ -332,6 +332,26 @@ int main(void)
             check("across queues, producer done between the wait and the signal", 0, 0);
         }
 
+        /* The CPU sets the value the consumer waits for, after the producer completed: the
+         * consumer runs after the set, so after the producer. Set first, they can overlap. */
+        {
+            id<MTLCommandQueue> qa = [dev newCommandQueue], qb = [dev newCommandQueue];
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            a = newcb(qa, 1); rclear(a, t, nil, 0, nil, 0); [a commit];
+            b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
+            ((id<MTLSharedEvent>)gates.lastObject).signaledValue = 1;   /* a's gate */
+            [a waitUntilCompleted];
+            usleep(50000);   /* let the completed handlers run */
+            ev.signaledValue = 1;
+            check("CPU sets the waited value after the producer completed", 0, 0);
+
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            a = newcb(qa, 1); rclear(a, t, nil, 0, nil, 0); [a commit];
+            b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
+            ev.signaledValue = 1;   /* a is still held by its gate */
+            check("CPU sets the waited value while the producer runs", 1, 0);
+        }
+
         /* The consumer's own signal is behind its wait. The independent
          * producer is committed immediately, with no CPU wait in between. */
         t = tex(1, 1); ev = [dev newSharedEvent];

@@ -60,7 +60,7 @@
 #define FP_EVHIST       64
 #define FP_SIGMAP       (1 << 14)
 #define FP_ENTCAP       512
-#define FP_PEND_TIMEOUT 256             /* commits a node may wait for an event signal */
+#define FP_PEND_TIMEOUT 256             /* commits (and CPU event sets) a node may wait for an event signal */
 #define FP_HOOKCLS      8
 
 enum { FP_RD = 1, FP_WR = 2, FP_MAYBE = 4 };    /* FP_MAYBE: declared read+write, may not write */
@@ -136,7 +136,8 @@ struct fp_queue;
 typedef struct fp_node {
     uint64_t uid, aseq;             /* aseq: analysis order, 0 = not analysed yet */
     uint64_t cb_uid, commit_tick, done_tick, pend_since;
-    uint64_t order_tick;            /* latest commit tick of this node and everything ordered before it */
+    uint64_t order_tick;            /* latest commit or release tick of this node and everything ordered before it */
+    uint64_t release_tick;          /* tick of the CPU set that released one of its event waits, 0 = none */
     int kind, state, idx;           /* state: 1 encoding, 2 ended, 3 committed, 4 analysed */
     _Atomic uint64_t open_uid;      /* nonzero while an encoder owns the slot */
     uint8_t uncertain, exempt, mtl4, mtl4_drawn;   /* mtl4_drawn: a draw or dispatch was encoded */
@@ -434,7 +435,7 @@ static fp_node *node_new(int kind)   /* lock held */
     memset(n->mtl4_first, 0, sizeof n->mtl4_first);
     memset(n->mtl4_last, 0, sizeof n->mtl4_last);
     if (n->uid && n->state && n->state < 4) g_st[ST_LOST]++;
-    n->uid = uid; n->aseq = 0; n->cb_uid = 0; n->commit_tick = 0; n->done_tick = 0; n->pend_since = 0; n->order_tick = 0;
+    n->uid = uid; n->aseq = 0; n->cb_uid = 0; n->commit_tick = 0; n->done_tick = 0; n->pend_since = 0; n->order_tick = 0; n->release_tick = 0;
     n->kind = kind; n->state = 1; n->idx = 0; n->uncertain = 0; n->exempt = 0; n->label[0] = 0;
     n->mtl4 = 0; n->mtl4_drawn = 0; n->mtl4_has_attachment = n->mtl4_render_options = 0;
     n->req_q = NULL; n->req_mark = 0; n->bar_cb = 0; n->bar_idx = 0;
@@ -3391,9 +3392,10 @@ static void analyse(fp_node *y)   /* lock held; every edge source is analysed or
             if (x->depth > best) { best = x->depth; y->chain_prev = x->uid; }
         }
     }
-    /* Work that completed before anything ordered before y was committed is ordered before y.
-     * phase_signal leaves such work out of a signal's edges, so carry the commit ticks along. */
-    y->order_tick = y->commit_tick;
+    /* Work that completed before anything ordered before y was committed, or before the CPU set
+     * that released one of its waits, is ordered before y. phase_signal leaves such work out of a
+     * signal's edges, so carry the ticks along. */
+    y->order_tick = MAX(y->commit_tick, y->release_tick);
     for (int i = 0; i < y->ned; i++) {
         const fp_edge *e = &y->ed[i];
         fp_node *x = node_get(e->src);
@@ -3482,7 +3484,10 @@ static int ready(fp_node *n, int force)
                 PUSH(n->ed, n->ned, n->ced, e);
                 done = 1;
             }
-            if (!done && !pending_signal && ev->cpu_max >= w.val) done = 1;
+            if (!done && !pending_signal && ev->cpu_max >= w.val) {   /* released by a CPU set, at this tick */
+                done = 1;
+                if (g_tick > n->release_tick) n->release_tick = g_tick;
+            }
             if (!done && (force == 2 || (force && !pending_signal) || g_tick - n->pend_since > FP_PEND_TIMEOUT)) {
                 if (ev->gpu) { n->uncertain = 1; g_st[ST_UNCERTAIN]++; }
                 if (!force) g_st[ST_TIMEOUTS]++;
@@ -7338,7 +7343,13 @@ static void h_ev_set(id self, SEL _cmd, uint64_t v)
     FPEventOwner *owner = objc_getAssociatedObject(self, &g_event_owner_key);
     if (!owner) return;
     pthread_mutex_lock(&g_lock);
-    if (v > owner->history.cpu_max) { owner->history.cpu_max = v; process_pending(0); }
+    if (v > owner->history.cpu_max) {
+        owner->history.cpu_max = v;
+        /* A new tick: work that completed before this set has done_tick < it, so it is ordered
+         * before the waits the set releases now (ready() records the tick). */
+        if (g_npend) ++g_tick;
+        process_pending(0);
+    }
     pthread_mutex_unlock(&g_lock);
 }
 

@@ -209,12 +209,51 @@ race-oracle run against the fix (490,503 inputs, 5.86M encoders, 1,779 edges) fo
 and no crashes. A first attempt hit a libFuzzer timeout in `waitUntilCompleted` at the moment the
 laptop lid closed (19:33:29 clamshell sleep); the saved input replays in 12 ms with 0 violations.
 
-**Note 5b (by reading, not reproduced):** `stale()` (src/fencepost.m:3249) lets `sweep()` drop a
-shadow entry once its encoder completed before the *current* tick. A waiter that was committed
-earlier and is still pending (as Y above) is then never checked against it, so whether 5a is
-reported, and whether a real race against such a waiter is reported, depends on where the sweep
-cursor is. The same `order_tick` fix does not cover this; sweeping would have to keep entries newer
-than the oldest pending node's commit tick.
+**Note 5b (2026-12-17): reproduced, and it hid a second false positive (5c).** `stale()` lets
+`sweep()` drop a shadow entry once its encoder completed before the *current* tick, while a waiter
+committed earlier may still be pending. Whether a report appears therefore depends on whether the sweep
+cursor reached the resource's slot (2,048 of 262,144 slots per commit) before the waiter is analysed.
+New fixed scenarios in `fuzz_races` (`Z_RACES_SCENARIO=3..5`) show it: Y waits for a value the CPU sets
+later, and P, on another queue, completes between Y's commit and the set (3). Before the fix this
+reported a RACE, and the same program preceded by 130 unrelated commits did not (4), because the sweep had
+dropped P's entry.
+
+Which way is right? Y runs after the set and the set comes after P, so 4's silence was correct and 3's
+report was finding **5c**. A wait the CPU releases had no ordering point: `ready()` dropped it with no
+edge, so `order_tick` stayed at Y's own commit tick. The ticks also could not express the order, because
+`g_tick` advanced only on commits, so P's `done_tick` and the set fell on the same tick.
+
+**Fixed (5c):**
+- `h_ev_set` advances `g_tick` when it raises the CPU value while nodes are pending.
+- `ready()` records that tick in the waiter's new `release_tick` when the CPU value releases a wait.
+- `analyse()` starts `order_tick` from `max(commit_tick, release_tick)`, so successors inherit it as
+  well.
+- Side effect: such CPU sets now count toward the 256-commit pending timeout (`FP_PEND_TIMEOUT`,
+  README).
+- Acceptance pair: scenario 3 is now +0, and scenario 5 (the CPU sets the value while P is held in
+  flight, a real overlap) still gives +1.
+- Regression tests: fptest "CPU sets the waited value after the producer completed" (fails without
+  the fix on both slices, races 1/0) and "... while the producer runs" (wants 1).
+- fptest 46/46 and the README suite pass on arm64 and x86_64.
+- All six oracle mutants are still caught (VIOLATIONS 12, 6, 2, 11, 7, 4 on the seeds).
+- A 15-minute race-oracle run against the fix (543,864 inputs, 5.87M encoders, 1,782 edges) found
+  VIOLATIONS 0 and no crashes.
+
+**The missed-race half of 5b, by reading:** a swept entry can only hide a *real* race if the waiter's
+GPU work could start before the event that finally triggers its analysis. Each trigger was checked:
+- **The signal's commit:** Y cannot run before its signal is committed. Anything swept by then has
+  `done_tick` below that commit, which is part of `order_tick`, so it is ordered anyway.
+- **A CPU set:** the same holds, now that `release_tick` exists (5c).
+- **A pending edge source** (a fence from a node that is itself pending): `order_tick` carries the
+  source's tick.
+- **The 256-commit timeout and the final forced flush:** Y is still blocked, unless the signal came
+  from somewhere fencepost cannot see. Waits like that are already marked uncertain, and their reports
+  are only "possible".
+- **A declared barrier holding Y behind pending work on its queue:** this is consistent if the
+  barrier is honoured. If it is not, the barrier check reports ORDER for Y anyway.
+
+So once 5c is fixed, the sweep only removes reports that would have been false, and `stale()`
+stays as it is.
 
 Reproduce: `fuzz/build.sh races`, copy `fuzz/seeds/races/*` to `fuzz/corpus/races/`, then
 `MTL_DEBUG_LAYER=1 nice -n 10 fuzz/out/fuzz_races fuzz/corpus/races -max_total_time=900 -timeout=10
@@ -234,6 +273,7 @@ pass the trace checker.
 
 ## Still to do
 - Race-detector oracle: done for Metal 3 (section 5). Left out: shared fences with several updaters,
-  waits committed before their signal (finding 5a lives there), parallel render encoders, Metal 4.
+  waits committed before their signal and waits the CPU releases (5a and 5c live there; covered only by
+  the fixed scenarios 1–5), parallel render encoders, Metal 4.
 - The Metal 4 path (mtl4test/mtl4races operations) in the generator.
 - Optional: `tools/fencepost-compare.py` with atheris.

@@ -122,11 +122,15 @@ static void z_summary(void)
 }
 
 /* Fixed, correctly synchronised programs outside the generator's rules (Z_RACES_SCENARIO=n), found by
- * reading the detector. Each prints the counter deltas; all should be 0.
+ * reading the detector. Each prints the counter deltas; all should be 0 except scenario 5.
  * 1: a consumer waits for an event before the signal is committed (as fptest's "wait committed before
  *    the signal"), and the producer P, earlier on the signalling queue, completes before the signal's
  *    command buffer S is committed. Y runs after S, S after P.
- * 2: the control: the same, but S is committed while P is still in flight. */
+ * 2: the control: the same, but S is committed while P is still in flight.
+ * 3: Y waits for a value the CPU sets (no GPU signal); P completes after Y's commit and before the
+ *    CPU sets the value. Y runs after the set, the set after P: ordered, want 0.
+ * 4: as 3, with 130 unrelated commits (sweeps cover every slot) between P's completion and the set: want 0.
+ * 5: the control: the CPU sets the value while P is held in flight; Y and P can overlap, want a race. */
 static void z_wait_inflight(long want)
 {
     for (int spins = 0; spins < 100000; spins++) {
@@ -159,6 +163,25 @@ static void z_scenario(int which)
         [c useResource:t usage:MTLResourceUsageRead];
         [c endEncoding];
         [y commit];
+        if (which >= 3) {
+            if (which != 5) {
+                gate.signaledValue = 1;
+                [p waitUntilCompleted];
+                z_wait_inflight(1);   /* fencepost has seen P complete; Y still waits */
+                if (which == 4) {     /* unrelated commits: the sweep cursor passes every slot */
+                    for (int k = 0; k < 130; k++) {
+                        id<MTLCommandBuffer> o = [z_q[0] commandBuffer];
+                        [o commit]; [o waitUntilCompleted];
+                    }
+                    z_wait_inflight(1);
+                }
+            }
+            ev.signaledValue = 1;     /* the CPU releases Y */
+            gate.signaledValue = 1;
+            [p waitUntilCompleted]; [y waitUntilCompleted];
+            z_wait_inflight(0);
+            goto done;
+        }
         if (which == 1) {
             gate.signaledValue = 1;
             [p waitUntilCompleted];
@@ -170,6 +193,7 @@ static void z_scenario(int which)
         gate.signaledValue = 1;
         [p waitUntilCompleted]; [s waitUntilCompleted]; [y waitUntilCompleted];
         z_wait_inflight(0);
+    done:
         fencepost_flush();
         fencepost_stats(s1, ST_COUNT);
         fprintf(stderr, "fuzz_races: scenario %d: races +%ld (hits +%ld), possible +%ld, order +%ld, partial +%ld\n", which,
