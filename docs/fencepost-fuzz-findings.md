@@ -401,16 +401,29 @@ after the fragment stage.
 - An event edge is `ready()`'s choice of releaser, so it is passed back over only if, as of the
   waiter's completion, that signal is still the lone lowest candidate and no CPU set reached the value
   first (`released_by()`). Without this check, a wait the CPU actually released would mark a producer
-  done that never ran. fptest has that control.
+  done that never ran. Ties count against it: a CPU set, or a candidate's commit, at the same tick as
+  the completion may have been the releaser (`<=`).
 - Edge groups and CPU releases are not passed back over. Neither are Metal 4 nodes (M1 is about that
   path), and the walk stops at recycled nodes.
 - R1b: `waitUntilSignaledValue:timeoutMS:` returning YES marks done the one signal that reaches the value
   (the lowest at or above it, unique, with no CPU set that high), and passes that back.
 - The wait hook is now installed always, not only with tracing; its trace call is guarded.
 
-Scenarios 9 and 10 flip to 0. fptest has 57 checks:
+Scenarios 9 and 10 flip to 0. fptest has 58 checks:
 - positive cases for R1 and R1b, which the previous detector fails;
-- controls for the CPU-released waiter, a tie between two queues, and a CPU-set value.
+- controls for the CPU-released waiter, a tie between two queues, and a CPU-set value;
+- a control where the waiter is bound to the signal first and the CPU set then releases it, at the same
+  tick as the completion. The advisor's review found this. The first version of 69151c1 compared with
+  `<` and missed the race (races 0/1). It is fixed in the follow-up commit.
+
+Guard mutants (fptest and scenarios 1–18):
+- `released_by()` always returning 1 is caught by the bound-then-CPU control.
+- Removing the `after != 1` skip is not caught. It only affects fence edges, which are same-queue, where
+  command-buffer completion already orders the work, so no test can tell the difference.
+- Removing the group skip is not caught, and cannot be: group edges have no bound-wait record, so
+  `released_by()` rejects them anyway. The skip is redundant.
+- Removing the Completed gate is not caught. Testing it needs a command buffer that ends in error, which
+  needs GPU work that faults, and we don't write that.
 
 The new fptest cases first broke two unrelated frame checks. fptest had used up fencepost's 32 tracked
 queues (`FP_MAXQ`), and commands on a 33rd queue are silently ignored. The timeout case now reuses held
@@ -429,7 +442,7 @@ many-waits check again.
 Validation of R1/R1b:
 - Scenarios 1–18: 5, 8, 11, 13, 14, 15 and 17 give +1 (the open R5/R6 cases plus the controls that want
   it); all others give 0.
-- fptest 57/57 on both slices, traced and untraced. The README suite passes.
+- fptest 57/57 on both slices, traced and untraced, and 58/58 after the follow-up. The README suite passes.
 - Mutants 1–8 are all caught (60 s each: 16,762, 8,562, 4,738, 9,077, 6,092, 5,267, 4,066, 1,705).
 - A 15-minute oracle run: 396,096 inputs, 113,015 CPU sets, 30,073 waits committed before their signal;
   VIOLATIONS 0, no blind-counter rises, no crash.

@@ -395,6 +395,19 @@ int main(void)
             b = newcb(qc, 0); cuse(b, t, RD, nil, nil); [b commit];
             check("a waiter released by the CPU: the producer is not done", 1, 0);
 
+            /* Control: the waiter is bound to the signal (analysed first), then the CPU sets the
+             * value with no commit in between, so the set and the completion share a tick. */
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            a = newcb(qa, 1); rclear(a, t, nil, 0, nil, 0); [a encodeSignalEvent:ev value:1]; [a commit];
+            fp_flush();
+            b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, tex(1, 1), RD, nil, nil); [b commit];
+            fp_flush();
+            ev.signaledValue = 1;
+            [b waitUntilCompleted];
+            usleep(50000);   /* let the completed handlers run */
+            b = newcb(qc, 0); cuse(b, t, RD, nil, nil); [b commit];
+            check("a waiter bound to the signal, released by the CPU: not done", 1, 0);
+
             /* The CPU saw the value (waitUntilSignaledValue): the one signal that reaches it has run,
              * and the work before it. qb and qc are free again; qa stays held. */
             for (int k = 0; k < 3; k++) {

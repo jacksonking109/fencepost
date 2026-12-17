@@ -560,7 +560,7 @@ python3 -I tests/mtl4_overhead.py arm64 x86_64
 python3 -I tests/mtl4_overhead.py --trace-timing arm64 x86_64
 ```
 
-`tests/fptest.m` runs 57 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
+`tests/fptest.m` runs 58 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
 and idle commits. Cases include
 
 - a fence updated after the vertex stage while the write happens in the fragment stage;

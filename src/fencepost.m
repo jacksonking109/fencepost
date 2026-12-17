@@ -3837,15 +3837,15 @@ static int released_by(const fp_node *y, uint64_t src)
         if (!ev) return 0;
         if (ev->cpu_max >= w.val) {
             uint64_t v, t = cpu_set_tick(ev, w.val, &v);
-            if (!t || t < y->done_tick) return 0;
+            if (!t || t <= y->done_tick) return 0;   /* a set at the completion's tick may have released it */
         }
         fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
         int gone, nc = event_candidates(ev, y->req_q, w, cand, val, &gone), at_low = 0;
         if (gone) return 0;
         uint64_t low = UINT64_MAX;
-        for (int a = 0; a < nc; a++) if (cand[a]->commit_tick < y->done_tick) low = MIN(low, val[a]);
+        for (int a = 0; a < nc; a++) if (cand[a]->commit_tick <= y->done_tick) low = MIN(low, val[a]);
         for (int a = 0; a < nc; a++)
-            if (cand[a]->commit_tick < y->done_tick && val[a] == low) {
+            if (cand[a]->commit_tick <= y->done_tick && val[a] == low) {
                 if (cand[a]->uid != src) return 0;
                 at_low = 1;
             }
