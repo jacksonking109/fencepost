@@ -548,7 +548,7 @@ python3 -I tests/mtl4_overhead.py arm64 x86_64
 python3 -I tests/mtl4_overhead.py --trace-timing arm64 x86_64
 ```
 
-`tests/fptest.m` runs 47 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
+`tests/fptest.m` runs 48 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
 and idle commits. Cases include
 
 - a fence updated after the vertex stage while the write happens in the fragment stage;
@@ -557,6 +557,7 @@ and idle commits. Cases include
 - a producer that completes after that wait is committed but before the signal is;
 - a wait the CPU releases by setting the event, after the producer completed or while it still runs, and while
   the waiting command buffer is still held behind an uncommitted one on its queue;
+- an event signal more than 1,024 encoders after the producer;
 - a fence that must be resolved in enqueue order, not commit order;
 - mip levels written and read through views;
 - a fence wait that crosses a frame boundary, which must not lengthen the new frame's chain.

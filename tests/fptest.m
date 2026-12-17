@@ -368,6 +368,18 @@ int main(void)
             check("CPU sets the waited value while the consumer is held behind its queue", 0, 0);
         }
 
+        /* The signal is 1,100 encoders after the producer, more than a declared barrier looks
+         * back over: it still follows the producer. */
+        {
+            id<MTLCommandQueue> qa = [dev newCommandQueue], qb = [dev newCommandQueue];
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            a = newcb(qa, 1); rclear(a, t, nil, 0, nil, 0);
+            for (int i = 0; i < 1100; i++) [[a computeCommandEncoder] endEncoding];
+            [a encodeSignalEvent:ev value:1]; [a commit];
+            b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
+            check("event signal 1,100 encoders after the producer", 0, 0);
+        }
+
         /* The consumer's own signal is behind its wait. The independent
          * producer is committed immediately, with no CPU wait in between. */
         t = tex(1, 1); ev = [dev newSharedEvent];

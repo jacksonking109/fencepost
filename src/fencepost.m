@@ -50,7 +50,8 @@
 #define FP_POOL         16384           /* live nodes (encoders + event signals) */
 #define FP_CBPOOL       4096
 #define FP_OPENCB       1024
-#define FP_QRECENT      1024
+#define FP_QRECENT      1024            /* nodes a declared barrier looks back over */
+#define FP_QRING        FP_W            /* per-queue history of nodes: an event signal follows all of them */
 #define FP_MAXQ         32
 #define FP_OBJBITS      18
 #define FP_OBJMAP       (1 << FP_OBJBITS)
@@ -185,7 +186,7 @@ typedef struct fp_queue {
     void *q;
     int idx, mtl4;
     uint64_t enq_assign, enq_next;
-    uint64_t recent[FP_QRECENT]; uint64_t nrecent;
+    uint64_t recent[FP_QRING]; uint64_t nrecent;
     uint64_t bar_mark, bar_cb; int bar_idx;   /* the last declared barrier */
     uint64_t *held; int nheld, cheld;
     fp_evwait *mtl4_waits;
@@ -3282,12 +3283,12 @@ static void check_barrier(fp_node *y)
 {
     fp_queue *q = y->req_q;
     uint64_t hi = y->req_mark, lo = hi > FP_QRECENT ? hi - FP_QRECENT : 0;
-    if (q->nrecent > FP_QRECENT && lo < q->nrecent - FP_QRECENT) lo = q->nrecent - FP_QRECENT;
+    if (q->nrecent > FP_QRING && lo < q->nrecent - FP_QRING) lo = q->nrecent - FP_QRING;
     fp_node *bad = NULL, *part = NULL;
     unsigned partial_stages = 0;
     long nbad = 0;
     for (uint64_t k = hi; k-- > lo;) {
-        fp_node *x = node_get(q->recent[k % FP_QRECENT]);
+        fp_node *x = node_get(q->recent[k % FP_QRING]);
         if (!x || x == y || x->kind == FPK_SIGNAL || x->exempt || !x->aseq || x->aseq >= y->aseq) continue;
         if (x->done_tick && x->done_tick < y->order_tick) continue;
         uint64_t d = y->aseq - x->aseq;
@@ -3512,9 +3513,9 @@ static int ready(fp_node *n, int force)
     if (n->req_q && n->req_mark) {   /* a declared barrier is judged once what it follows is analysed */
         fp_queue *q = n->req_q;
         uint64_t hi = n->req_mark, lo = hi > FP_QRECENT ? hi - FP_QRECENT : 0;
-        if (q->nrecent > FP_QRECENT && lo < q->nrecent - FP_QRECENT) lo = q->nrecent - FP_QRECENT;
+        if (q->nrecent > FP_QRING && lo < q->nrecent - FP_QRING) lo = q->nrecent - FP_QRING;
         for (uint64_t k = hi; k-- > lo;) {
-            fp_node *x = node_get(q->recent[k % FP_QRECENT]);
+            fp_node *x = node_get(q->recent[k % FP_QRING]);
             if (x && x != n && x->state == 3) return 0;
         }
     }
@@ -3554,7 +3555,7 @@ static void process_pending(int force)   /* lock held */
 
 static void queue_recent(fp_queue *q, uint64_t uid)
 {
-    q->recent[q->nrecent++ % FP_QRECENT] = uid;
+    q->recent[q->nrecent++ % FP_QRING] = uid;
 }
 
 static void frame_boundary(uint64_t timestamp, fp_trace_cb *trace)
@@ -3570,9 +3571,11 @@ static fp_node *phase_signal(fp_queue *q, uint64_t cb_uid, uint64_t tick, fp_ite
     if (!n) return NULL;
     it->uid = n->uid;
     n->cb_uid = cb_uid; n->state = 2;
-    unsigned first = q->nrecent > FP_QRECENT ? q->nrecent - FP_QRECENT : 0;
-    for (unsigned k = first; !q->mtl4 && k < q->nrecent; k++) {   /* Metal 3 signal edges */
-        fp_node *p = node_get(q->recent[k % FP_QRECENT]);
+    /* Metal 3 signal edges, to everything earlier on the queue that may still run. The ring holds
+     * FP_W nodes: anything further back is outside every later node's ordering window anyway. */
+    uint64_t first = q->nrecent > FP_QRING ? q->nrecent - FP_QRING : 0;
+    for (uint64_t k = first; !q->mtl4 && k < q->nrecent; k++) {
+        fp_node *p = node_get(q->recent[k % FP_QRING]);
         if (!p || (p->done_tick && p->done_tick < tick)) continue;
         fp_edge e = { p->uid, 1, 0 };
         PUSH(n->ed, n->ned, n->ced, e);
@@ -8731,7 +8734,7 @@ __attribute__((visibility("default"))) int fencepost_test_signal_window(void)
         return 0;
     }
     fp_queue_signal entry = { signal->uid, 0 };
-    fp_queue queue = { .nrecent = FP_QRECENT + 1, .mtl4_signals = &entry, .mtl4_nsignals = 1 };
+    fp_queue queue = { .nrecent = FP_QRING + 1, .mtl4_signals = &entry, .mtl4_nsignals = 1 };
     uint64_t saved_tick = g_tick;
     g_tick = 1;
     mtl4_retire_signals(&queue, 1);
