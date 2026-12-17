@@ -391,12 +391,55 @@ producer prefix done. With two signalling queues it can credit the wrong produce
 twin of R2: `done_tick` set on work that may not have finished, so later work is treated as ordered
 after it and a race is missed. It is the only caller left.
 
-R1 is next.
+**R1 and R1b fixed.** A completion is passed back to what the completed node waited on to the end
+(`pass_back()`): the sources of its `after == 1` edges, transitively, are marked done at its completion
+tick. Those sources are: an event signal, the work before that signal on its queue, and a fence updated
+after the fragment stage.
+- Only Metal 3 nodes whose command buffer's status is Completed start a pass-back (`done_seen`). The
+  waiter-completed rule in `ready()` also uses only `done_seen` now, so an errored command buffer no
+  longer counts.
+- An event edge is `ready()`'s choice of releaser, so it is passed back over only if, as of the
+  waiter's completion, that signal is still the lone lowest candidate and no CPU set reached the value
+  first (`released_by()`). Without this check, a wait the CPU actually released would mark a producer
+  done that never ran. fptest has that control.
+- Edge groups and CPU releases are not passed back over. Neither are Metal 4 nodes (M1 is about that
+  path), and the walk stops at recycled nodes.
+- R1b: `waitUntilSignaledValue:timeoutMS:` returning YES marks done the one signal that reaches the value
+  (the lowest at or above it, unique, with no CPU set that high), and passes that back.
+- The wait hook is now installed always, not only with tracing; its trace call is guarded.
+
+Scenarios 9 and 10 flip to 0. fptest has 57 checks:
+- positive cases for R1 and R1b, which the previous detector fails;
+- controls for the CPU-released waiter, a tie between two queues, and a CPU-set value.
+
+The new fptest cases first broke two unrelated frame checks. fptest had used up fencepost's 32 tracked
+queues (`FP_MAXQ`), and commands on a 33rd queue are silently ignored. The timeout case now reuses held
+queues. That silent limit is worth a blind-spot counter later.
+
+The oracle's `reach()` restriction is replaced by the matching rule. A path may enter a CPU set from any
+vertex that the start reaches over edges fencepost passes back over (out of an F vertex or a signal, or
+the encoder's own V -> F), or from an earlier set. With `pass_back` disabled in the detector, a 2-minute
+run finds 1 violation. The generator does reach R1 orderings, but rarely. It never calls
+`waitUntilSignaledValue`, so R1b has no generator coverage, only scenario 10 and fptest.
+
+Metal 4 command buffers set `done_seen` from their feedback (no error), so the waiter-completed rule
+still applies to them. Pass-back itself stays Metal 3 only. A first full run without this failed the
+many-waits check again.
+
+Validation of R1/R1b:
+- Scenarios 1–18: 5, 8, 11, 13, 14, 15 and 17 give +1 (the open R5/R6 cases plus the controls that want
+  it); all others give 0.
+- fptest 57/57 on both slices, traced and untraced. The README suite passes.
+- Mutants 1–8 are all caught (60 s each: 16,762, 8,562, 4,738, 9,077, 6,092, 5,267, 4,066, 1,705).
+- A 15-minute oracle run: 396,096 inputs, 113,015 CPU sets, 30,073 waits committed before their signal;
+  VIOLATIONS 0, no blind-counter rises, no crash.
 
 ## Still to do
 - Race-detector oracle: done for Metal 3 (sections 5 and 7). Left out: shared fences with several
   updaters, parallel render encoders, Metal 4 (including the Metal 4 twins of 5a and 5c, queue-level
   waits, unexamined).
-- Audit findings (section 7): R1 next; R5 and R6 not approved; M1 (Metal 4) to decide.
+- Audit findings (section 7): R1–R4 fixed; R5 and R6 not approved; M1 (Metal 4) to decide.
+- Generator: a `waitUntilSignaledValue` operation (R1b coverage); more R1 shapes (completion seen, then commit).
+- A blind-spot counter for queues past `FP_MAXQ` (currently silent).
 - The Metal 4 path (mtl4test/mtl4races operations) in the generator.
 - Optional: `tools/fencepost-compare.py` with atheris.

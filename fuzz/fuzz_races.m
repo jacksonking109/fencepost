@@ -12,8 +12,8 @@
  *    the wait in the same command buffer;
  *  - a CPU set K (of a value a command buffer waits for): (x, F) -> K for every encoder x of the command
  *    buffers K waits for (complete, and seen complete by fencepost, before the set) and those before
- *    them on their queue; K-1 -> K; and K -> (y, V) for the encoders after the wait. Only x itself, or
- *    an earlier set, may lead into K (see reach());
+ *    them on their queue; K-1 -> K; and K -> (y, V) for the encoders after the wait. A path enters K only
+ *    from an earlier set, or over edges fencepost passes a completion back along (see reach());
  *  - drain: everything committed, CPU-waited on, and seen completed by fencepost is ordered before
  *    everything committed afterwards (the model is simply reset).
  * An access to an untracked resource is emitted only if plain reachability orders it against every
@@ -540,16 +540,44 @@ static void edge(int a, int b) { z_adj[a][b / 64] |= 1ull << (b % 64); }
  * set through GPU edges first (x -> signal -> z, z complete before the set) is real, but fencepost does
  * not pass a completion back to the work before it (audit R1, scenario 9), so the model does not claim
  * it either. */
+/* An edge fencepost passes a completion back over (see pass_back() in src/fencepost.m): out of an
+ * encoder's end (F), out of an event signal, or an encoder's own V -> F. A completed encoder proves its
+ * source finished. An edge out of a V vertex to another encoder does not: fencepost marks whole encoders
+ * done, and that source's fragment work may still run. */
+static int passes_back(int a, int b)
+{
+    if (a >= 2 * MAXN + MAXCB) return 0;          /* CPU sets are ordered by their tick instead */
+    if (a >= 2 * MAXN) return 1;                  /* a signal */
+    return (a & 1) || b == a + 1;
+}
+
+/* Is `to` ordered after `from`? GPU edges freely; a CPU set K only from a vertex that `from` reaches
+ * over edges fencepost passes back (so its completion is known when K is made: K's own edges come from
+ * encoders seen complete), or from an earlier set. */
 static int reach(int from, int to)
 {
-    uint64_t seen[NW] = {0}, cpu[NW] = {0};
-    int stack[NV], n = 0, from_node = from < 2 * MAXN ? from / 2 : -1;
+    uint64_t seen[NW] = {0}, pb[NW] = {0}, cpu[NW] = {0};
+    int stack[NV], n = 0;
     for (int v = 2 * MAXN + MAXCB; v < NV; v++) cpu[v / 64] |= 1ull << (v % 64);
     if (from == to) return 1;
+    stack[n++] = from; pb[from / 64] |= 1ull << (from % 64);   /* pass-back closure of from */
+    while (n) {
+        int a = stack[--n];
+        for (int w = 0; w < NW; w++) {
+            uint64_t m = z_adj[a][w] & ~pb[w] & ~cpu[w];
+            while (m) {
+                int b = w * 64 + __builtin_ctzll(m);
+                m &= m - 1;
+                if (!passes_back(a, b)) continue;
+                pb[b / 64] |= 1ull << (b % 64);
+                stack[n++] = b;
+            }
+        }
+    }
     stack[n++] = from; seen[from / 64] |= 1ull << (from % 64);
     while (n) {
         int a = stack[--n];
-        int may_enter_cpu = a >= 2 * MAXN + MAXCB || (a < 2 * MAXN && a / 2 == from_node);
+        int may_enter_cpu = a >= 2 * MAXN + MAXCB || (pb[a / 64] >> (a % 64) & 1);
         for (int w = 0; w < NW; w++) {
             uint64_t m = z_adj[a][w] & ~seen[w];
             if (!may_enter_cpu) m &= ~cpu[w];

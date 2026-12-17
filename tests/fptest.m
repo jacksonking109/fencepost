@@ -368,6 +368,54 @@ int main(void)
             check("CPU sets the waited value while the consumer is held behind its queue", 0, 0);
         }
 
+        /* A waiter's completion is passed back to the signal that released it and to the work
+         * before that signal, even while the signalling command buffer itself is still running. */
+        {
+            id<MTLCommandQueue> qa = [dev newCommandQueue], qb = [dev newCommandQueue], qc = [dev newCommandQueue];
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            id<MTLSharedEvent> hold = [dev newSharedEvent];
+            [gates addObject:hold];
+            a = newcb(qa, 0); rclear(a, t, nil, 0, nil, 0); [a encodeSignalEvent:ev value:1];
+            [a encodeWaitForEvent:hold value:1]; [a commit];   /* still running after the signal */
+            b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, tex(1, 1), RD, nil, nil); [b commit];
+            [b waitUntilCompleted];
+            usleep(50000);   /* let the completed handlers run */
+            b = newcb(qc, 0); cuse(b, t, RD, nil, nil); [b commit];
+            check("a waiter completed: the work before its signal is done", 0, 0);
+            hold.signaledValue = 1;
+
+            /* Control: the CPU set the value, so the waiter's completion says nothing of the
+             * producer, which is still held by its gate. */
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            a = newcb(qa, 1); rclear(a, t, nil, 0, nil, 0); [a encodeSignalEvent:ev value:1]; [a commit];
+            b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, tex(1, 1), RD, nil, nil); [b commit];
+            ev.signaledValue = 1;
+            [b waitUntilCompleted];
+            usleep(50000);   /* let the completed handlers run */
+            b = newcb(qc, 0); cuse(b, t, RD, nil, nil); [b commit];
+            check("a waiter released by the CPU: the producer is not done", 1, 0);
+
+            /* The CPU saw the value (waitUntilSignaledValue): the one signal that reaches it has run,
+             * and the work before it. qb and qc are free again; qa stays held. */
+            for (int k = 0; k < 3; k++) {
+                t = tex(1, 1); ev = [dev newSharedEvent];
+                id<MTLSharedEvent> mid = [dev newSharedEvent];
+                [gates addObject:mid];
+                id<MTLCommandBuffer> p = newcb(qb, 0); rclear(p, t, nil, 0, nil, 0);
+                [p encodeSignalEvent:ev value:1]; [p encodeWaitForEvent:mid value:1]; [p commit];
+                if (k == 1) { b = newcb(qc, 0); [b encodeSignalEvent:ev value:1]; [b commit]; }
+                if (k == 2) ev.signaledValue = 1;
+                [ev waitUntilSignaledValue:1 timeoutMS:5000];
+                b = newcb(qc, 0); cuse(b, t, RD, nil, nil); [b commit];
+                check(k == 0 ? "the CPU saw the value: the work before its one signal is done"
+                      : k == 1 ? "the CPU saw the value, signalled by two queues: neither is known done"
+                               : "the CPU saw the value it had set itself: the producer is not known done",
+                      k == 0 ? 0 : 1, 0);
+                mid.signaledValue = 1;
+                [p waitUntilCompleted];
+            }
+        }
+
         /* The signal is 1,100 encoders after the producer, more than a declared barrier looks
          * back over: it still follows the producer. */
         {
@@ -407,12 +455,13 @@ int main(void)
             check("either of two signals may release the wait; both follow the producer", 0, 0);
 
             /* Only a higher value is known and it has not run: the wait is deferred. Past the
-             * pending timeout it binds to that signal rather than going uncertain. */
-            id<MTLCommandQueue> qg = [dev newCommandQueue], qh = [dev newCommandQueue], qi = [dev newCommandQueue];
+             * pending timeout it binds to that signal rather than going uncertain.
+             * The queues above are held until the end, which this case does not mind; reusing them
+             * keeps the program within fencepost's 32 tracked queues. */
             t = tex(1, 1); ev = [dev newSharedEvent];
-            a = newcb(qg, 1); rclear(a, t, nil, 0, nil, 0); [a encodeSignalEvent:ev value:5]; [a commit];
-            b = newcb(qh, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
-            for (int k = 0; k < 300; k++) [newcb(qi, 0) commit];
+            a = newcb(qd, 1); rclear(a, t, nil, 0, nil, 0); [a encodeSignalEvent:ev value:5]; [a commit];
+            b = newcb(qe, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
+            for (int k = 0; k < 300; k++) [newcb(qf, 0) commit];
             check("a wait released only by a higher, unrun signal binds at the timeout", 0, 0);
         }
 

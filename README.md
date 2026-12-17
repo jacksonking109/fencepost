@@ -411,7 +411,11 @@ in Xcode. Metal 4 game capture under Wine and simultaneous native ends on the sa
     higher values have been signalled and none has run, analysis waits, since a lower one would run first, until
     one of them or the waiting command buffer completes (or 256 commits pass, then it takes the lowest known). If
     several queues signal the same lowest value, the wait is ordered only after what precedes all of them.
-  - A command buffer that completed before another was committed.
+  - A command buffer that completed before another was committed. A completion also covers what it waited on to
+    the end: the signal that released one of its event waits (when that signal is the only one that could have, and
+    no CPU set reached the value first), the work before that signal on its queue, and fences updated after the
+    fragment stage, transitively. A `waitUntilSignaledValue:timeoutMS:` that returns `YES` counts the same way for the
+    one signal that reaches the value. Metal 3 command buffers only, and only when their status is Completed.
 - **Ancestor sets:** for each node and stage, fencepost keeps a bitset of everything ordered before it, over a sliding
   window of 4096 nodes. A query is one bit test.
 - **When analysis runs:** at `commit`. A node whose event wait is not yet signalled waits until it is, or until the CPU
@@ -556,7 +560,7 @@ python3 -I tests/mtl4_overhead.py arm64 x86_64
 python3 -I tests/mtl4_overhead.py --trace-timing arm64 x86_64
 ```
 
-`tests/fptest.m` runs 52 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
+`tests/fptest.m` runs 57 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
 and idle commits. Cases include
 
 - a fence updated after the vertex stage while the write happens in the fragment stage;
@@ -568,6 +572,8 @@ and idle commits. Cases include
 - an event signal more than 1,024 encoders after the producer;
 - waits released by the lowest satisfying value, whichever signal was committed first, by a CPU set made
   earlier, or by either of two signals of the same value;
+- a waiter's completion, or a CPU `waitUntilSignaledValue`, passed back to the work before the signal, with
+  controls where the CPU set the value or two queues signalled it;
 - a fence that must be resolved in enqueue order, not commit order;
 - mip levels written and read through views;
 - a fence wait that crosses a frame boundary, which must not lengthen the new frame's chain.

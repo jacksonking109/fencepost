@@ -111,6 +111,7 @@ typedef struct {
 
 typedef struct { uint64_t src; uint8_t after, before, group; } fp_edge;   /* group: see ready() */
 typedef struct { void *ev; uint64_t val, queue_seq; uint8_t before; uint64_t ticket; } fp_evwait;
+typedef struct { uint64_t src; fp_evwait w; } fp_bound;   /* an event wait bound to one signal */
 typedef struct { void *f; uint64_t src; uint8_t st; } fp_fwait;
 typedef struct { void *f; uint8_t st; } fp_fupd;
 typedef struct { uint64_t uid, seq; } fp_queue_signal;
@@ -140,6 +141,7 @@ typedef struct fp_node {
     uint64_t order_tick;            /* latest commit or release tick of this node and everything ordered before it */
     uint64_t release_tick;          /* work completed before this tick is ordered before the node's released waits */
     uint8_t ngroup;                 /* event waits bound to several possible signals (edge groups) */
+    uint8_t done_seen;              /* done_tick came from this node's own Completed handler */
     int kind, state, idx;           /* state: 1 encoding, 2 ended, 3 committed, 4 analysed */
     _Atomic uint64_t open_uid;      /* nonzero while an encoder owns the slot */
     uint8_t uncertain, exempt, mtl4, mtl4_drawn;   /* mtl4_drawn: a draw or dispatch was encoded */
@@ -151,6 +153,7 @@ typedef struct fp_node {
     fp_fwait *fw;    int nfw, cfw;
     fp_fupd *fu;     int nfu, cfu;
     fp_edge *ed;     int ned, ced;
+    fp_bound *bw;    int nbw, cbw;
     fp_evwait *ew;   int nev, cev;
     struct fp_queue *req_q;         /* declared barrier: must follow req_q's nodes before req_mark */
     uint64_t req_mark, bar_cb;
@@ -438,12 +441,12 @@ static fp_node *node_new(int kind)   /* lock held */
     memset(n->mtl4_first, 0, sizeof n->mtl4_first);
     memset(n->mtl4_last, 0, sizeof n->mtl4_last);
     if (n->uid && n->state && n->state < 4) g_st[ST_LOST]++;
-    n->uid = uid; n->aseq = 0; n->cb_uid = 0; n->commit_tick = 0; n->done_tick = 0; n->pend_since = 0; n->order_tick = 0; n->release_tick = 0; n->ngroup = 0;
+    n->uid = uid; n->aseq = 0; n->cb_uid = 0; n->commit_tick = 0; n->done_tick = 0; n->pend_since = 0; n->order_tick = 0; n->release_tick = 0; n->ngroup = 0; n->done_seen = 0;
     n->kind = kind; n->state = 1; n->idx = 0; n->uncertain = 0; n->exempt = 0; n->label[0] = 0;
     n->mtl4 = 0; n->mtl4_drawn = 0; n->mtl4_has_attachment = n->mtl4_render_options = 0;
     n->req_q = NULL; n->req_mark = 0; n->bar_cb = 0; n->bar_idx = 0;
     n->frame = 0; n->queue_seq = 0; n->chain_prev = 0; n->depth = 0;
-    n->ndescriptions = n->nacc = n->nfw = n->nfu = n->ned = n->nev = 0;
+    n->ndescriptions = n->nacc = n->nfw = n->nfu = n->ned = n->nev = n->nbw = 0;
     clear_deferred_attachments(n);
     return n;
 }
@@ -3385,6 +3388,7 @@ static void check_barrier(fp_node *y)
     }
 }
 
+static void pass_back(fp_node *y);
 static void analyse(fp_node *y)   /* lock held; every edge source is analysed or gone */
 {
     y->aseq = ++g_aseq;
@@ -3450,6 +3454,7 @@ static void analyse(fp_node *y)   /* lock held; every edge source is analysed or
         if (y->kind != FPK_SIGNAL) { r->nenc++; if (y->depth > r->depth) { r->depth = y->depth; r->tail = y->uid; } }
     }
     if (y->kind != FPK_SIGNAL) g_st[ST_NODES]++;
+    if (y->done_seen && !y->mtl4) pass_back(y);
     if (y->kind != FPK_SIGNAL && y->req_q && y->req_mark) check_barrier(y);
     for (int i = 0; i < y->nacc; i++) check_access(y, &y->acc[i]);
     if (g_trace_enabled) trace_analyse(y);
@@ -3548,7 +3553,7 @@ static int ready(fp_node *n, int force)
             int cpu = !gone && ev->cpu_max >= w.val;
             uint64_t cpu_v = w.val, cpu_t = cpu ? cpu_set_tick(ev, w.val, &cpu_v) : 0;
             /* Once the waiter has completed, its releaser was committed (or set) before that. */
-            uint64_t horizon = n->done_tick;
+            uint64_t horizon = n->done_seen ? n->done_tick : 0;
             if (horizon && cpu_t > horizon) cpu = 0;
             if (gone) {
                 g_st[ST_EVENT_UNKNOWN_SIGNALS]++;
@@ -3586,6 +3591,8 @@ static int ready(fp_node *n, int force)
                     if (nk == 1 && !cpu) {
                         fp_edge e = { cand[keep[0]]->uid, 1, w.before, 0 };
                         PUSH(n->ed, n->ned, n->ced, e);
+                        fp_bound bound = { e.src, w };
+                        PUSH(n->bw, n->nbw, n->cbw, bound);
                     } else {
                         /* Several possible releasers: y is ordered only after what precedes all of
                          * them (analyse() intersects an edge group's ancestors), and only work that
@@ -3814,13 +3821,71 @@ static void queue_submit(fp_queue *q, fp_cb *c)   /* in enqueue order */
     }
 }
 
-static void cb_mark_done(uint64_t uid)
+/* A node that completed proves that whatever it waited on to the end had completed too: the source
+ * of every edge with after == 1 (an event signal, a queue's earlier work behind a signal, a fence
+ * updated after the fragment stage), transitively. Mark those done at the same tick, so work
+ * committed after this completion is ordered after them. Edge groups and CPU releases name no
+ * single source, and Metal 4 nodes keep their own completion checkpoints. */
+/* Was this event wait of y released by src, as of y's completion? src must be the lowest-valued signal
+ * committed before then (alone at that value), and no CPU set may have reached the value before then. */
+static int released_by(const fp_node *y, uint64_t src)
+{
+    for (int i = 0; i < y->nbw; i++) {
+        if (y->bw[i].src != src) continue;
+        fp_evwait w = y->bw[i].w;
+        fp_ev *ev = ev_get(w.ev);
+        if (!ev) return 0;
+        if (ev->cpu_max >= w.val) {
+            uint64_t v, t = cpu_set_tick(ev, w.val, &v);
+            if (!t || t < y->done_tick) return 0;
+        }
+        fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
+        int gone, nc = event_candidates(ev, y->req_q, w, cand, val, &gone), at_low = 0;
+        if (gone) return 0;
+        uint64_t low = UINT64_MAX;
+        for (int a = 0; a < nc; a++) if (cand[a]->commit_tick < y->done_tick) low = MIN(low, val[a]);
+        for (int a = 0; a < nc; a++)
+            if (cand[a]->commit_tick < y->done_tick && val[a] == low) {
+                if (cand[a]->uid != src) return 0;
+                at_low = 1;
+            }
+        return at_low;
+    }
+    return 0;
+}
+
+static uint64_t *g_pb; static int g_npb, g_cpb;
+static void pass_back(fp_node *y)   /* lock held; y analysed and done_seen */
+{
+    g_npb = 0;
+    PUSH(g_pb, g_npb, g_cpb, y->uid);
+    while (g_npb) {
+        fp_node *n = node_get(g_pb[--g_npb]);
+        if (!n) continue;
+        for (int i = 0; i < n->ned; i++) {
+            const fp_edge *e = &n->ed[i];
+            if (e->group || e->after != 1) continue;
+            fp_node *x = node_get(e->src);
+            if (!x || x->mtl4 || (x->done_tick && x->done_tick <= y->done_tick)) continue;
+            /* An event edge is ready()'s choice of releaser; pass back only if it was the only one. */
+            if (x->kind == FPK_SIGNAL && n->kind != FPK_SIGNAL && !released_by(n, x->uid)) continue;
+            x->done_tick = y->done_tick;
+            PUSH(g_pb, g_npb, g_cpb, x->uid);
+        }
+    }
+}
+
+static void cb_mark_done(uint64_t uid, int completed)
 {
     fp_cb *c = cb_get(uid);
     if (c)
         for (int i = 0; i < c->nit; i++) {
             fp_node *n = c->it[i].type != 2 ? node_get(c->it[i].uid) : NULL;
-            if (n && !n->done_tick) n->done_tick = g_tick;
+            if (!n || n->done_tick) continue;
+            n->done_tick = g_tick;
+            if (!completed) continue;
+            n->done_seen = 1;
+            if (n->aseq && !n->mtl4) pass_back(n);   /* otherwise analyse() does it */
         }
 }
 
@@ -3853,7 +3918,8 @@ static void cb_done(uint64_t uid, fp_trace_cb *trace, id<MTLCommandBuffer> b, ui
     }
     pthread_mutex_lock(&g_lock);
     g_inflight--;
-    cb_mark_done(uid);
+    if (status == MTLCommandBufferStatusNotEnqueued) status = b.status;
+    cb_mark_done(uid, status == MTLCommandBufferStatusCompleted);
     if (g_npend) process_pending(0);   /* waits deferred until a releasing signal ran */
     if ((g_capture_on & CAP_GPU_ERROR) && status == MTLCommandBufferStatusError)
         capture_request("gpu-error");
@@ -7098,7 +7164,7 @@ static void mtl4_completed(fp_mtl4_submission *submission, id<MTL4CommitFeedback
     }
     pthread_mutex_lock(&g_lock);
     g_inflight--;
-    for (NSUInteger i = 0; i < submission->ncbs; i++) cb_mark_done(submission->cbs[i]);
+    for (NSUInteger i = 0; i < submission->ncbs; i++) cb_mark_done(submission->cbs[i], !failed);
     if (failed) {
         g_mtl4_gpu_errors++;
         if (g_ring && g_ring_gpuerr)
@@ -7484,15 +7550,46 @@ static void h_ev_set(id self, SEL _cmd, uint64_t v)
     pthread_mutex_unlock(&g_lock);
 }
 
+/* The CPU saw an event reach value (waitUntilSignaledValue returned YES). Values only rise, so the
+ * signal that got there is the lowest-valued one at or above it. If that is a single GPU signal, and
+ * no CPU set reached the value, it has completed: mark it done now and pass that back to the work
+ * before it. Work committed after the wait is then ordered after it. */
+static void cpu_saw_value(fp_ev *ev, uint64_t value)   /* lock held */
+{
+    if (ev->cpu_max >= value) return;
+    fp_evwait w = { .val = value };
+    fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
+    int gone, nc = event_candidates(ev, NULL, w, cand, val, &gone);
+    if (gone || !nc) return;
+    uint64_t low = UINT64_MAX;
+    for (int a = 0; a < nc; a++) low = MIN(low, val[a]);
+    fp_node *sig = NULL;
+    for (int a = 0; a < nc; a++)
+        if (val[a] == low) {
+            if (sig) return;   /* a tie: either may have got there */
+            sig = cand[a];
+        }
+    if (sig->mtl4 || sig->done_tick) return;
+    sig->done_tick = g_tick;
+    sig->done_seen = 1;
+    if (sig->aseq) pass_back(sig);   /* otherwise analyse() does it */
+}
+
 static BOOL h_ev_wait_signaled(id self, SEL _cmd, uint64_t value, uint64_t timeout)
 {
     ENTER;
     @try {
         BOOL (*original)(id, SEL, uint64_t, uint64_t) = ORIG(H_EV_WAIT_SIGNALED, BOOL (*)(id, SEL, uint64_t, uint64_t));
         uint64_t frame = 0;
-        uint64_t start = OUTER ? trace_wait_begin(&frame) : 0;
+        uint64_t start = __builtin_expect(g_trace_enabled, 0) && OUTER ? trace_wait_begin(&frame) : 0;
+        FPEventOwner *owner = OUTER ? objc_getAssociatedObject(self, &g_event_owner_key) : nil;
         BOOL signaled = original(self, _cmd, value, timeout);
         if (start) trace_wait_end(frame, start, _cmd, "cpu wait", 0, !signaled);
+        if (signaled && owner) {
+            pthread_mutex_lock(&g_lock);
+            cpu_saw_value(&owner->history, value);
+            pthread_mutex_unlock(&g_lock);
+        }
         return signaled;
     } @finally {
         LEAVE;
@@ -8204,12 +8301,13 @@ static const hook_def cb_hooks[] = {
 };
 static const hook_def event_hooks[] = {
     HD(H_EV_SET, "setSignaledValue:", h_ev_set),
+    HD(H_EV_WAIT_SIGNALED, "waitUntilSignaledValue:timeoutMS:", h_ev_wait_signaled),
 };
 static const hook_def cb_wait_hooks[] = {
     HD(H_CB_WAIT_COMPLETED, "waitUntilCompleted", h_cb_wait_completed),
     HD(H_CB_WAIT_SCHEDULED, "waitUntilScheduled", h_cb_wait_scheduled),
 };
-static const hook_def shared_event_wait_hooks[] = {
+static const hook_def shared_event_wait_hooks[] = {   /* events from a shared handle: timing only */
     HD(H_EV_WAIT_SIGNALED, "waitUntilSignaledValue:timeoutMS:", h_ev_wait_signaled),
 };
 static const hook_def layer_wait_hooks[] = {
@@ -8374,7 +8472,7 @@ static void hook_cb(Class cls)
 }
 static void hook_event(Class cls)
 {
-    install_with_trace(cls, 103, event_hooks, N(event_hooks), shared_event_wait_hooks, N(shared_event_wait_hooks));
+    install_with_trace(cls, 103, event_hooks, N(event_hooks), NULL, 0);
 }
 static void hook_shared_event_wait(Class cls) { install(cls, 115, shared_event_wait_hooks, N(shared_event_wait_hooks)); }
 static void hook_drawable_wait(void)
