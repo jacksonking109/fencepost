@@ -136,6 +136,7 @@ struct fp_queue;
 typedef struct fp_node {
     uint64_t uid, aseq;             /* aseq: analysis order, 0 = not analysed yet */
     uint64_t cb_uid, commit_tick, done_tick, pend_since;
+    uint64_t order_tick;            /* latest commit tick of this node and everything ordered before it */
     int kind, state, idx;           /* state: 1 encoding, 2 ended, 3 committed, 4 analysed */
     _Atomic uint64_t open_uid;      /* nonzero while an encoder owns the slot */
     uint8_t uncertain, exempt, mtl4, mtl4_drawn;   /* mtl4_drawn: a draw or dispatch was encoded */
@@ -433,7 +434,7 @@ static fp_node *node_new(int kind)   /* lock held */
     memset(n->mtl4_first, 0, sizeof n->mtl4_first);
     memset(n->mtl4_last, 0, sizeof n->mtl4_last);
     if (n->uid && n->state && n->state < 4) g_st[ST_LOST]++;
-    n->uid = uid; n->aseq = 0; n->cb_uid = 0; n->commit_tick = 0; n->done_tick = 0; n->pend_since = 0;
+    n->uid = uid; n->aseq = 0; n->cb_uid = 0; n->commit_tick = 0; n->done_tick = 0; n->pend_since = 0; n->order_tick = 0;
     n->kind = kind; n->state = 1; n->idx = 0; n->uncertain = 0; n->exempt = 0; n->label[0] = 0;
     n->mtl4 = 0; n->mtl4_drawn = 0; n->mtl4_has_attachment = n->mtl4_render_options = 0;
     n->req_q = NULL; n->req_mark = 0; n->bar_cb = 0; n->bar_idx = 0;
@@ -3171,7 +3172,7 @@ static int fp4_barrier_stages(fp_node *x, fp_node *y)
 static int ordered(const fp_ent *e, fp_node *x, fp_node *y, const fp_acc *a)
 {
     if (!x) return 1;
-    if (x->done_tick && x->done_tick < y->commit_tick) return 1;   /* completed before y was committed */
+    if (x->done_tick && x->done_tick < y->order_tick) return 1;   /* completed before y, or work ordered before y, was committed */
     uint64_t d = y->aseq - e->aseq;
     if (d >= FP_W) { g_st[ST_WINDOW]++; return 1; }
     if (!e->a.mtl4_stage && !a->mtl4_stage) {
@@ -3287,7 +3288,7 @@ static void check_barrier(fp_node *y)
     for (uint64_t k = hi; k-- > lo;) {
         fp_node *x = node_get(q->recent[k % FP_QRECENT]);
         if (!x || x == y || x->kind == FPK_SIGNAL || x->exempt || !x->aseq || x->aseq >= y->aseq) continue;
-        if (x->done_tick && x->done_tick < y->commit_tick) continue;
+        if (x->done_tick && x->done_tick < y->order_tick) continue;
         uint64_t d = y->aseq - x->aseq;
         if (d >= FP_W) continue;
         if (y->mtl4) {
@@ -3390,10 +3391,14 @@ static void analyse(fp_node *y)   /* lock held; every edge source is analysed or
             if (x->depth > best) { best = x->depth; y->chain_prev = x->uid; }
         }
     }
+    /* Work that completed before anything ordered before y was committed is ordered before y.
+     * phase_signal leaves such work out of a signal's edges, so carry the commit ticks along. */
+    y->order_tick = y->commit_tick;
     for (int i = 0; i < y->ned; i++) {
         const fp_edge *e = &y->ed[i];
         fp_node *x = node_get(e->src);
         if (!x || !x->aseq || x->aseq >= y->aseq) continue;
+        if (x->order_tick > y->order_tick) y->order_tick = x->order_tick;
         if (x->frame == y->frame && x->depth > best) { best = x->depth; y->chain_prev = x->uid; }
         uint64_t d = y->aseq - x->aseq;
         if (d >= FP_W) continue;

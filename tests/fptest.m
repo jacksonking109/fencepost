@@ -317,6 +317,21 @@ int main(void)
         a = newcb(q1, 0); rclear(a, t, nil, 0, nil, 0); [a encodeSignalEvent:ev value:1]; [a commit];
         check("across queues, wait committed before the signal", 0, 0);
 
+        /* The producer completes after the waiter is committed but before the signal is: the
+         * signal no longer names it, yet it still runs before the signal and so before the read. */
+        {   /* fresh queues: q1 and q2 hold gated work until the end, and a waitUntilCompleted
+             * behind it would never return */
+            id<MTLCommandQueue> qa = [dev newCommandQueue], qb = [dev newCommandQueue];
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            a = newcb(qa, 1); rclear(a, t, nil, 0, nil, 0); [a commit];
+            b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
+            ((id<MTLSharedEvent>)gates.lastObject).signaledValue = 1;   /* a's gate */
+            [a waitUntilCompleted];
+            usleep(50000);   /* let the completed handlers run */
+            a = newcb(qa, 0); [a encodeSignalEvent:ev value:1]; [a commit];
+            check("across queues, producer done between the wait and the signal", 0, 0);
+        }
+
         /* The consumer's own signal is behind its wait. The independent
          * producer is committed immediately, with no CPU wait in between. */
         t = tex(1, 1); ev = [dev newSharedEvent];

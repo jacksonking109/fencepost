@@ -190,12 +190,24 @@ committed before P completed. The edge P → S is gone and nothing replaces it.
 Who hits it: any program that commits a waiting command buffer before the signalling one (fptest's
 own "wait committed before the signal" pattern) while earlier work on the signalling queue finishes
 in between, e.g. a frame that waits on the previous frame's event.
-Proposed fix (not applied; fencepost source needs Jackson's OK): give each node an `order_tick` =
+Proposed fix (Fable): give each node an `order_tick` =
 max(its commit tick, the commit ticks of the signals it waits for, the `order_tick` of its edge
 sources), set in `analyse()`, and test `x->done_tick < y->order_tick` in `ordered()` and
 `check_barrier()`. Anything finished before a signal was committed finished before that signal ran,
 so before the waiter. Simpler but costlier: drop the `done_tick` skip at line 3566. Regression test:
 scenario 1 as an fptest case expecting 0.
+
+**Fixed (Jackson OK'd, 2026-12-16):** the `order_tick` version. `analyse()` sets
+`y->order_tick` = max(own commit tick, `order_tick` of each analysed edge source); `ordered()` and
+`check_barrier()` test `x->done_tick < y->order_tick`. `scan()` keeps `commit_tick` on purpose: it
+drops shadow entries for every later node, and a larger tick there could drop history that a
+pending, earlier-committed waiter still needs (note 5b). Regression test: fptest case "across queues,
+producer done between the wait and the signal" (on its own queues; fails without the fix on both
+slices, races 1/0). fptest 44/44 and the README suite pass on arm64 and x86_64; scenario 1 now gives
+races +0; all six oracle mutants are still caught (VIOLATIONS 2–12 on the seeds). A 15-minute
+race-oracle run against the fix (490,503 inputs, 5.86M encoders, 1,779 edges) found VIOLATIONS 0
+and no crashes. A first attempt hit a libFuzzer timeout in `waitUntilCompleted` at the moment the
+laptop lid closed (19:33:29 clamshell sleep); the saved input replays in 12 ms with 0 violations.
 
 **Note 5b (by reading, not reproduced):** `stale()` (src/fencepost.m:3249) lets `sweep()` drop a
 shadow entry once its encoder completed before the *current* tick. A waiter that was committed
