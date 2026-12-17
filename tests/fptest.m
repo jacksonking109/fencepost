@@ -405,6 +405,15 @@ int main(void)
             b = newcb(qe, 0); [b encodeWaitForEvent:e2 value:1]; [b encodeSignalEvent:ev value:1]; [b commit];
             b = newcb(qf, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
             check("either of two signals may release the wait; both follow the producer", 0, 0);
+
+            /* Only a higher value is known and it has not run: the wait is deferred. Past the
+             * pending timeout it binds to that signal rather than going uncertain. */
+            id<MTLCommandQueue> qg = [dev newCommandQueue], qh = [dev newCommandQueue], qi = [dev newCommandQueue];
+            t = tex(1, 1); ev = [dev newSharedEvent];
+            a = newcb(qg, 1); rclear(a, t, nil, 0, nil, 0); [a encodeSignalEvent:ev value:5]; [a commit];
+            b = newcb(qh, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
+            for (int k = 0; k < 300; k++) [newcb(qi, 0) commit];
+            check("a wait released only by a higher, unrun signal binds at the timeout", 0, 0);
         }
 
         /* The consumer's own signal is behind its wait. The independent

@@ -408,7 +408,8 @@ in Xcode. Metal 4 game capture under Wine and simultaneous native ends on the sa
   - An event wait paired with the signal that releases it. A shared event's value is taken to only rise, as D3D12
     fences and Vulkan timeline semaphores require, so that is the signal with the lowest satisfying value. If the
     CPU set a satisfying value before that signal was committed, the CPU set releases the wait instead. If only
-    higher values have been signalled and none has run, analysis waits, since a lower one would run first. If
+    higher values have been signalled and none has run, analysis waits, since a lower one would run first, until
+    one of them or the waiting command buffer completes (or 256 commits pass, then it takes the lowest known). If
     several queues signal the same lowest value, the wait is ordered only after what precedes all of them.
   - A command buffer that completed before another was committed.
 - **Ancestor sets:** for each node and stage, fencepost keeps a bitset of everything ordered before it, over a sliding
@@ -433,7 +434,7 @@ The summary reports blind spots where it can identify them.
 - **Event signals** are taken to follow all earlier work on their queue.
 - **Event waits** are judged with the signals and CPU sets known when the wait is analysed. A signal committed
   later that would have released it first is not seen. A program that lowers an event's value is outside these
-  rules.
+  rules. A wait still held back when the process exits is never analysed; the exit summary counts them.
 - **Retired work:** a command buffer that completed before the next commit is treated as ordered. A race whose window
   closed that way on this run is missed.
 - **Frame chains** follow fences and events only. Ordering Metal adds itself between encoders using tracked resources
@@ -555,7 +556,7 @@ python3 -I tests/mtl4_overhead.py arm64 x86_64
 python3 -I tests/mtl4_overhead.py --trace-timing arm64 x86_64
 ```
 
-`tests/fptest.m` runs 51 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
+`tests/fptest.m` runs 52 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
 and idle commits. Cases include
 
 - a fence updated after the vertex stage while the write happens in the fragment stage;

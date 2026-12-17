@@ -2951,6 +2951,8 @@ static void summary(int final)
                "%ld checks past the %d-encoder window, %ld nodes dropped\n",
                g_st[ST_HEAP_USES], g_st[ST_PARALLEL], g_st[ST_TIMEOUTS], g_st[ST_UNCERTAIN], g_st[ST_WINDOW],
                FP_W, g_st[ST_LOST]);
+    if (final && g_npend)
+        fp_log("fencepost:   %d encoders still waiting for an event signal at exit (not analysed)\n", g_npend);
     if (g_st[ST_NODE_POOL_EXHAUSTED])
         fp_log("fencepost:   node pool exhausted: %ld nodes skipped while all slots were open\n",
                g_st[ST_NODE_POOL_EXHAUSTED]);

@@ -367,10 +367,29 @@ waits for 1–40) never analysed its render encoders: a Metal 4 signal only coun
 later submission on its queue completes.
 
 Results: scenarios 8, 11, 15 (R4 recipe) and 17 (tie) flip from 0 to +1, and controls 16 and 18 stay
-0. fptest has 51 checks; the old detector fails the two new race cases. The README suite passes on both
+0. fptest had 51 checks; the old detector fails the two new race cases. The README suite passes on both
 slices, and a 3-minute oracle run gives VIOLATIONS 0. Trade-off: a wait released only by a higher value
 stays unanalysed until that signal or the waiter finishes. If the process exits first, it is never
 judged (the old code bound it at once).
+
+Follow-ups (advisor review of 5b4ad9e):
+- At the pending timeout, a deferred wait binds to its lowest known candidate, as the old code did, rather
+  than going uncertain. A new fptest case pins this (52 checks): with late binding removed it reports
+  "possible 1/0".
+- The exit summary now counts encoders still waiting for an event signal ("not analysed"). Before, a wait
+  held at exit was silent.
+- Mutants 1–8 are still all caught (60 s each: VIOLATIONS 14,881, 7,741, 4,185, 8,937, 5,770, 5,123, 3,451,
+  1,692). Rediscovery was not rerun, because the generator has not changed since 6749df8.
+- Removing the waiter-completed rule (horizon) changes nothing in scenarios 1–18, fptest or a 2-minute
+  oracle run. Only the Metal 4 many-waits suite check catches it, so it counts as a liveness fix.
+- `cb_mark_done` sets `done_tick` whatever the command buffer's status. An errored waiter therefore
+  counts as "completed" for the horizon too. R1 adds a Completed-only gate, and this should use it.
+
+**New finding M1 (Metal 4, not fixed, needs Jackson's decision).** `mtl4_retire_waits` still picks
+the releasing signal with `first_event_signal`, the old first-in-history rule. It marks that signal's
+producer prefix done. With two signalling queues it can credit the wrong producer, which is the Metal 4
+twin of R2: `done_tick` set on work that may not have finished, so later work is treated as ordered
+after it and a race is missed. It is the only caller left.
 
 R1 is next.
 
@@ -378,6 +397,6 @@ R1 is next.
 - Race-detector oracle: done for Metal 3 (sections 5 and 7). Left out: shared fences with several
   updaters, parallel render encoders, Metal 4 (including the Metal 4 twins of 5a and 5c, queue-level
   waits, unexamined).
-- Audit findings (section 7): R1 next; R5 and R6 not approved.
+- Audit findings (section 7): R1 next; R5 and R6 not approved; M1 (Metal 4) to decide.
 - The Metal 4 path (mtl4test/mtl4races operations) in the generator.
 - Optional: `tools/fencepost-compare.py` with atheris.
