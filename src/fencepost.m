@@ -3556,7 +3556,10 @@ static int ready(fp_node *n, int force)
             uint64_t horizon = n->done_seen ? n->done_tick : 0;
             if (horizon && cpu_t > horizon) cpu = 0;
             if (gone) {
+                /* The releasing signal's record is lost: y's order against it is unknown, so its
+                 * reports are possible, not certain (R5). Never bind a newer signal instead. */
                 g_st[ST_EVENT_UNKNOWN_SIGNALS]++;
+                n->uncertain = 1;
                 done = 1;
             } else if (nc || cpu) {
                 int keep[FP_MAXQ], nk = 0;
@@ -8850,7 +8853,7 @@ __attribute__((visibility("default"))) int fencepost_test_recycled_signal(void)
     fp_evwait wait = { key, 1, 0, 0, 0 };
     PUSH(waiter->ew, waiter->nev, waiter->cev, wait);
     long before = g_st[ST_EVENT_UNKNOWN_SIGNALS];
-    settled = !node_get(recycled) && ready(waiter, 0) && !waiter->ned && !waiter->nev &&
+    settled = !node_get(recycled) && ready(waiter, 0) && !waiter->ned && !waiter->nev && waiter->uncertain &&
         g_st[ST_EVENT_UNKNOWN_SIGNALS] == before + 1;
 done:
     if (later) later->state = 0;
@@ -8880,8 +8883,9 @@ __attribute__((visibility("default"))) int fencepost_test_rotated_signal(void)
     long before = g_st[ST_EVENT_UNKNOWN_SIGNALS];
     fp_evwait wait = { key, 2, 0, 0, 0 };
     PUSH(waiter->ew, waiter->nev, waiter->cev, wait);
-    int unknown = ready(waiter, 0) && !waiter->ned && !waiter->nev &&
+    int unknown = ready(waiter, 0) && !waiter->ned && !waiter->nev && waiter->uncertain &&
         g_st[ST_EVENT_UNKNOWN_SIGNALS] == before + 1;
+    waiter->uncertain = 0;
     wait.val = 3;
     PUSH(waiter->ew, waiter->nev, waiter->cev, wait);
     int selected = ready(waiter, 0) && waiter->ned == 1 && waiter->ed[0].src == later->uid;
