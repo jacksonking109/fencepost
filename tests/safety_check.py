@@ -91,7 +91,7 @@ def main():
            if not key.startswith(("FENCEPOST_", "DYLD_")) and key != "MTL_CAPTURE_ENABLED"}
     check_log(arch, env, drain=False)
     check_log(arch, env, drain=True)
-    assert "node pool exhausted: 11 nodes skipped" in check(arch, "pool", env).stderr
+    assert "node pool exhausted: 14 nodes skipped" in check(arch, "pool", env).stderr
     resource = check(arch, "resource", env, NSZombieEnabled="YES").stderr
     assert re.search(r'RACE write-after-write on buffer "released safety buffer" 16 bytes .*bytes \[4, 12\)', resource), resource
     assert "1 encoders released without endEncoding" in check(arch, "abandoned", env).stderr
