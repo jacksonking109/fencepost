@@ -3470,34 +3470,10 @@ static void record_event_signal(fp_ev *ev, uint64_t value, uint64_t uid)
     ev->gpu = ev->known = 1;
 }
 
-/* Find the earliest eligible signal. A recycled node or a rotated-out value
- * that could satisfy the wait leaves its source unknown. Substituting a newer
- * signal could incorrectly order the waiter after unrelated work. */
-static fp_node *first_event_signal(const fp_ev *ev, const fp_queue *queue, fp_evwait wait, int *gone)
-{
-    if (gone) *gone = 0;
-    if (!ev || !ev->known) return NULL;
-    uint64_t first = ev->nh > FP_EVHIST ? ev->nh - FP_EVHIST : 0;
-    if (first && ev->rotated_max >= wait.val) {
-        /* The discarded values no longer have queue and position metadata. */
-        if (gone) *gone = 1;
-        return NULL;
-    }
-    for (uint64_t k = first; k < ev->nh; k++) {
-        if (ev->h[k % FP_EVHIST].val < wait.val) continue;
-        fp_node *signal = node_get(ev->h[k % FP_EVHIST].uid);
-        if (!signal) {
-            if (gone) *gone = 1;
-            return NULL;
-        }
-        if (signal->req_q != queue || signal->queue_seq < wait.queue_seq) return signal;
-    }
-    return NULL;
-}
-
 /* The signals that may release a wait: for each signalling queue, its first signal (in queue order) of
  * a high enough value. Which one does is a runtime fact, so ready() keeps them all. *gone when a
- * possible one's record is lost (rotated out of the history, or its node recycled). */
+ * possible one's record is lost (rotated out of the history, or its node recycled); never substitute a
+ * newer signal for it, which could order the waiter after unrelated work. */
 static int event_candidates(const fp_ev *ev, const fp_queue *queue, fp_evwait wait,
                             fp_node **out, uint64_t *val, int *gone)
 {
@@ -7123,9 +7099,18 @@ static void mtl4_retire_waits(fp_queue *q, uint64_t limit)
     while (retired < q->mtl4_nwaits && q->mtl4_waits[retired].ticket <= limit) {
         fp_evwait wait = q->mtl4_waits[retired++];
         fp_ev *event = ev_get(wait.ev);
-        if (event && event->cpu_max >= wait.val) continue;
-        fp_node *signal = first_event_signal(event, q, wait, NULL);
-        if (!signal || !signal->mtl4) continue;
+        if (!event || event->cpu_max >= wait.val) continue;
+        /* The releaser is the lowest-valued candidate (an event's value only rises), as in ready().
+         * Credit it only when it is unique; a tie or a lost record credits nothing (audit M1). */
+        fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
+        int gone, nc = event_candidates(event, q, wait, cand, val, &gone), tie = 0;
+        if (gone || !nc) continue;
+        uint64_t low = UINT64_MAX;
+        for (int a = 0; a < nc; a++) low = MIN(low, val[a]);
+        fp_node *signal = NULL;
+        for (int a = 0; a < nc; a++)
+            if (val[a] == low) { tie |= signal != NULL; signal = cand[a]; }
+        if (tie || !signal->mtl4) continue;
         fp_queue *producer = signal->req_q;
         for (fp_node *p = signal; p && p->queue_seq >= producer->mtl4_event_completed_through;
              p = node_get(p->mtl4_previous)) {
@@ -8832,6 +8817,47 @@ done:
     return passed;
 }
 
+/* Audit M1: queue A's producer is followed by A's signal of 2; queue B then signals 1 with nothing
+ * before it. A wait for 1 that retires was released by B (the lowest value is reached first), so A's
+ * producer must not be marked done. A wait for 2 retiring does prove it. */
+__attribute__((visibility("default"))) int fencepost_test_mtl4_retire_source(void)
+{
+    NSObject *object = [[NSObject alloc] init];
+    void *key = event_key(object, 1);
+    pthread_mutex_lock(&g_lock);
+    static fp_queue qa, qb, qc;
+    fp_node *p = node_new(FPK_COMPUTE), *sa = node_new(FPK_SIGNAL), *sb = node_new(FPK_SIGNAL);
+    int passed = 0;
+    if (!p || !sa || !sb) goto done;
+    if (!g_tick) g_tick = 1;
+    p->mtl4 = sa->mtl4 = sb->mtl4 = 1;
+    p->req_q = sa->req_q = &qa;
+    sb->req_q = &qb;
+    p->queue_seq = 0; sa->queue_seq = 1; sb->queue_seq = 0;
+    sa->mtl4_previous = p->uid;
+    qa.mtl4_event_completed_through = qb.mtl4_event_completed_through = 0;
+    fp_ev *event = ev_get(key);
+    record_event_signal(event, 2, sa->uid);
+    record_event_signal(event, 1, sb->uid);
+    fp_evwait low = { key, 1, 0, 0, 1 };
+    PUSH(qc.mtl4_waits, qc.mtl4_nwaits, qc.mtl4_cwaits, low);
+    mtl4_retire_waits(&qc, 1);
+    int spared = !p->done_tick && !qa.mtl4_event_completed_through && !qc.mtl4_nwaits;
+    fp_evwait high = { key, 2, 0, 0, 2 };
+    PUSH(qc.mtl4_waits, qc.mtl4_nwaits, qc.mtl4_cwaits, high);
+    mtl4_retire_waits(&qc, 2);
+    int credited = p->done_tick && qa.mtl4_event_completed_through == 2;
+    passed = spared && credited;
+done:
+    if (p) p->state = 0;
+    if (sa) sa->state = 0;
+    if (sb) sb->state = 0;
+    qc.mtl4_nwaits = 0;
+    pthread_mutex_unlock(&g_lock);
+    [object release];
+    return passed;
+}
+
 /* The earliest satisfying signal's node was recycled: the wait settles with no edge,
  * not with an edge to the later, analysed signal. */
 __attribute__((visibility("default"))) int fencepost_test_recycled_signal(void)
@@ -8988,7 +9014,8 @@ __attribute__((visibility("default"))) int fencepost_test_safety_pool(void)
     pthread_mutex_unlock(&g_lock);
     /* Each fixture must return failure with no available slots. */
     int hooks_safe = !fencepost_test_wait_source() && !fencepost_test_recycled_signal() &&
-        !fencepost_test_rotated_signal() && !fencepost_test_event_lifetime() && !fencepost_test_signal_window();
+        !fencepost_test_rotated_signal() && !fencepost_test_event_lifetime() && !fencepost_test_signal_window() &&
+        !fencepost_test_mtl4_retire_source();
     pthread_mutex_lock(&g_lock);
     fp_node *last = node_get(first_uid + FP_POOL - 1);
     if (last) last->state = 2;

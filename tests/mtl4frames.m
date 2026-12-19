@@ -452,6 +452,12 @@ int main(int argc, const char **argv)
             puts("rotated source counted without an edge; higher value used the recorded signal");
             return 0;
         }
+        if (argc == 2 && !strcmp(argv[1], "--retire-source")) {
+            int (*test_retire)(void) = dlsym(RTLD_DEFAULT, "fencepost_test_mtl4_retire_source");
+            if (!test_retire || !test_retire()) return fail("a retired wait credited a producer that had not released it");
+            puts("a retired wait credited only the signal that released it");
+            return 0;
+        }
         if (argc == 2 && !strcmp(argv[1], "--reflection-retry")) {
             if (@available(macOS 26.0, *))
                 return reflection_retry(MTLCreateSystemDefaultDevice());
