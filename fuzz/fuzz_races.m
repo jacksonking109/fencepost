@@ -166,8 +166,9 @@ static void z_summary(void)
  *     committed first. Q and W are unordered: want +1.
  * 12 (R3): the signal follows the producer by 1,100 empty encoders: want 0.
  * 13 (R5): the satisfying value is one of 65 signals, rotated out of history: want 0 (or possible).
- * 14 (R6): 520 chained readers push an unordered gated reader out of the capped shadow list before a
- *     write that conflicts with it: want +1.
+ * 14 (R6): 520 chained readers push an unordered reader, analysed at commit and held after its read,
+ *     out of the capped shadow list before a write that conflicts with it: want +1. (Held before its
+ *     read, the reader is analysed last and finds the write itself, which hid the bug.)
  * 15 (R4, as the audit wrote it): Q's signal of 2 is held behind the gate; the CPU sets 1, which
  *     releases W at once: want +1.
  * 16: control, the pipelined shape: P, signal 1, more work, signal 2 on one queue; W waits 1: want 0.
@@ -322,9 +323,11 @@ static void z_scenario(int which)
                 [w commit];
                 gate.signaledValue = 1;
             } else if (which == 14) {          /* R6: shadow list cap (FP_ENTCAP) evicts an unordered reader */
+                /* The read comes before the hold, so it is analysed at commit and stays in the read
+                 * list; held at the top, it would be analysed last and find the write itself. */
                 id<MTLCommandBuffer> r0 = [z_q[0] commandBuffer];
-                [r0 encodeWaitForEvent:gate value:1];
                 zcomp(r0, t, MTLResourceUsageRead);
+                [r0 encodeWaitForEvent:gate value:1];
                 [r0 commit];
                 id<MTLFence> f = [z_dev newFence];
                 id<MTLCommandBuffer> x = [z_q[1] commandBuffer];

@@ -231,8 +231,10 @@ be a fence update or wait. Fences order covered work on the same queue. Queue ev
 work across queues, including between Metal 3 and Metal 4. Commit feedback orders completed work before a
 later submission. The trace summary counts waits with missing event records in `event_wait_lookup_misses`
 and waits whose signal history has become unavailable in `event_wait_unknown_signals`. These waits resolve
-without a dependency edge. Signal records follow the event object’s lifetime. If an evicted signal value could
-satisfy a wait, fencepost counts its source as unknown.
+without a dependency edge, and races involving the waiting encoder are reported as *possible*. Signal records follow
+the event object’s lifetime. If an evicted signal value could satisfy a wait, fencepost counts its source as unknown.
+When a Metal 4 queue wait completes, fencepost marks done only the work before the signal that released it: the one
+with the lowest satisfying value. If two queues signalled that value, or the CPU set it, nothing is marked.
 
 Render attachments load at the start of the pass and store at its end, both in the Fragment stage. Apple's
 documentation leaves the effect of an in-encoder wait on the load unspecified. Fencepost treats a consumer
@@ -435,6 +437,10 @@ The summary reports blind spots where it can identify them.
 - **Read+write `useResource`:** a kernel may or may not write the resource. Conflicts that rest only on such a "may
   write" are reported as *possible*, not as races.
 - **Parallel render encoders** are outside Metal 3 race analysis.
+- **Resource history:** each resource keeps up to 512 reads and 512 writes for later checks. A full list first drops
+  finished entries and entries ordered before a newer access that covers them. If it is still over three quarters
+  full, the oldest entries go: later accesses are not checked against them, and the summary counts them
+  (`history_drops`).
 - **Event signals** are taken to follow all earlier work on their queue.
 - **Event waits** are judged with the signals and CPU sets known when the wait is analysed. A signal committed
   later that would have released it first is not seen. A program that lowers an event's value is outside these
@@ -560,7 +566,7 @@ python3 -I tests/mtl4_overhead.py arm64 x86_64
 python3 -I tests/mtl4_overhead.py --trace-timing arm64 x86_64
 ```
 
-`tests/fptest.m` runs 58 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
+`tests/fptest.m` runs 59 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
 and idle commits. Cases include
 
 - a fence updated after the vertex stage while the write happens in the fragment stage;
@@ -570,6 +576,7 @@ and idle commits. Cases include
 - a wait the CPU releases by setting the event, after the producer completed or while it still runs, and while
   the waiting command buffer is still held behind an uncommitted one on its queue;
 - an event signal more than 1,024 encoders after the producer;
+- a reader pushed out of a full resource history by 520 chained readers;
 - waits released by the lowest satisfying value, whichever signal was committed first, by a CPU set made
   earlier, or by either of two signals of the same value;
 - a waiter's completion, or a CPU `waitUntilSignaledValue`, passed back to the work before the signal, with

@@ -439,6 +439,16 @@ int main(void)
             [a encodeSignalEvent:ev value:1]; [a commit];
             b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
             check("event signal 1,100 encoders after the producer", 0, 0);
+
+            /* R6: a reader analysed at commit and held (behind qa's gated buffer) is followed by 520
+             * chained readers and a write on qb. The full read list must keep the unordered reader. */
+            id<MTLTexture> t2 = tex(1, 1);
+            id<MTLFence> chain = [dev newFence];
+            a = newcb(qa, 0); cuse(a, t2, RD, nil, nil); [a commit];
+            b = newcb(qb, 0);
+            for (int i = 0; i < 520; i++) cuse(b, t2, RD, i ? chain : nil, chain);
+            cuse(b, t2, MTLResourceUsageWrite, chain, nil); [b commit];
+            check("a held reader pushed out of a full resource history by 520 chained readers", 1, 0);
         }
 
         /* Which signal releases a wait. An event's value only rises, so the lowest satisfying value

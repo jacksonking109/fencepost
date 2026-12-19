@@ -60,7 +60,9 @@
 #define FP_FENCEMAP     8192
 #define FP_EVHIST       64
 #define FP_SIGMAP       (1 << 14)
-#define FP_ENTCAP       512
+#ifndef FP_ENTCAP
+#define FP_ENTCAP       512   /* -DFP_ENTCAP=8 in a fuzz build exercises hist_trim() */
+#endif
 #define FP_PEND_TIMEOUT 256             /* commits and CPU event sets a node may wait for an event signal */
 #define FP_HOOKCLS      8
 
@@ -89,7 +91,7 @@ enum { ST_RACE_UNIQ, ST_POSS_UNIQ, ST_RACE_HITS, ST_POSS_HITS, ST_NODES, ST_ACCE
        ST_OBJS, ST_OBJ_DROPS, ST_ANALYSIS_NS,
        ST_FRAMES, ST_FRAME_ENC, ST_FRAME_CHAIN, ST_GPU_IDLE,   /* last finished frame's encoders and chain */
        ST_EVENT_LOOKUP_MISSES, ST_EVENT_UNKNOWN_SIGNALS,
-       ST_NODE_POOL_EXHAUSTED, ST_ABANDONED_ENCODERS, ST_COUNT };
+       ST_NODE_POOL_EXHAUSTED, ST_ABANDONED_ENCODERS, ST_HIST_DROPS, ST_COUNT };
 
 typedef struct { uint64_t w[FP_WORDS]; } fp_bits;
 
@@ -2388,7 +2390,8 @@ static void trace_summary(FILE *f, fp_trace_counts totals, const fp_trace_summar
         "heap_uses", "parallel", "tracked", "timeouts", "uncertain", "window", "lost",
         "order_unique", "order_hits", "partial_unique", "partial_hits", "barriers",
         "objs", "obj_drops", "analysis_ns", "frames", "frame_enc", "frame_chain", "gpu_idle",
-        "event_wait_lookup_misses", "event_wait_unknown_signals", "node_pool_exhausted", "abandoned_encoders"
+        "event_wait_lookup_misses", "event_wait_unknown_signals", "node_pool_exhausted", "abandoned_encoders",
+        "history_drops"
     };
     _Static_assert(sizeof stats / sizeof *stats == ST_COUNT, "trace summary must include all detector counters");
     trace_header_at(f, 'i', 0, timestamp, "fencepost", "fencepost summary", state->origin ?: timestamp);
@@ -2965,6 +2968,9 @@ static void summary(int final)
         fp_log("fencepost:   event waits with missing records: %ld\n", g_st[ST_EVENT_LOOKUP_MISSES]);
     if (g_st[ST_EVENT_UNKNOWN_SIGNALS])
         fp_log("fencepost:   event waits with unavailable signal history: %ld\n", g_st[ST_EVENT_UNKNOWN_SIGNALS]);
+    if (g_st[ST_HIST_DROPS])
+        fp_log("fencepost:   accesses dropped from full resource histories (later accesses not checked against them): %ld\n",
+               g_st[ST_HIST_DROPS]);
     if (g_trace) fflush(g_trace);
     pthread_mutex_unlock(&g_lock);
 }
@@ -3225,6 +3231,38 @@ static void scan(fp_ent *list, int *n, fp_node *y, const fp_acc *a, int *merged)
     *n = j;
 }
 
+static int stale(const fp_ent *e);
+
+/* A full shadow list first sheds entries that cannot matter (R6): finished ones (stale()), and ones
+ * ordered before a newer entry of another encoder that covers their range. Anything ordered after
+ * the newer entry is ordered after them too, and anything that is not is reported against the newer
+ * one. The newer entry tried is the next one and the newest one, which catches chains. Only if that
+ * leaves the list over 3/4 full does the oldest part go, counted as a blind spot. */
+static void hist_trim(fp_ent *list, int *n)
+{
+    int j = 0, total = *n;
+    const fp_ent last = list[total - 1];
+    for (int i = 0; i < total; i++) {
+        fp_ent e = list[i];
+        fp_node *x = node_get(e.uid);
+        int drop = stale(&e);
+        for (int k = 0; !drop && k < 2; k++) {
+            const fp_ent *f = k ? &last : (i + 1 < total ? &list[i + 1] : NULL);
+            if (!f || f->uid == e.uid || f->aseq - e.aseq >= FP_W || !covers(&f->a, &e.a)) continue;
+            fp_node *z = node_get(f->uid);
+            if (z && ordered(&e, x, z, &f->a)) drop = 1;
+        }
+        if (!drop) list[j++] = e;
+    }
+    if (j > FP_ENTCAP * 3 / 4) {
+        int gone = j - FP_ENTCAP / 2;
+        memmove(list, list + gone, (size_t)(j - gone) * sizeof *list);
+        j -= gone;
+        g_st[ST_HIST_DROPS] += gone;
+    }
+    *n = j;
+}
+
 /* A read is checked against earlier writes only; a write against reads and writes. Most
  * accesses are reads, so they never walk the (long) list of earlier reads. */
 static void check_access(fp_node *y, const fp_acc *a)
@@ -3240,10 +3278,7 @@ static void check_access(fp_node *y, const fp_acc *a)
     if (merged) return;
     fp_ent **list = writes ? &o->w : &o->r;
     int *n = writes ? &o->nw : &o->nr, *cap = writes ? &o->cw : &o->cr;
-    if (*n >= FP_ENTCAP) {
-        memmove(*list, *list + FP_ENTCAP / 2, (size_t)(*n - FP_ENTCAP / 2) * sizeof **list);
-        *n -= FP_ENTCAP / 2;
-    }
+    if (*n >= FP_ENTCAP) hist_trim(*list, n);
     fp_ent ne = { *a, y->uid, y->aseq };
     PUSH(*list, *n, *cap, ne);
 }
