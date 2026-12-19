@@ -100,9 +100,13 @@ typedef struct {
     uint64_t a0, a1;        /* texture: mip levels [a0,a1); buffer: bytes [a0,a1) */
     uint32_t s0, s1;        /* texture: slices [s0,s1) */
     uint8_t is_tex, rw, sf, sl, via;   /* sf/sl: first and last stage the access happens in */
+    uint8_t alias;          /* 1 buffer, 2 texture: this is the heap-memory copy of an access (see alias_of) */
     uint16_t mtl4_stage;
     uint32_t first_epoch, last_epoch;
     union { uint64_t gpu_address; int description; };
+    void *heap;             /* placed resource: its placement heap's store, and where in the heap it lies */
+    uint64_t heap_off, heap_size;
+    void *owner;            /* on an alias copy: the resource's own store */
 } fp_acc;
 
 typedef struct {
@@ -641,6 +645,21 @@ static void describe_node(char *buf, size_t len, const fp_node *n)
 
 static void describe_store(char *buf, size_t len, const fp_node *n, const fp_acc *a)
 {
+    if (a->alias) {   /* the resource itself; the heap range is reported separately */
+        fp_acc own = *a;
+        own.alias = 0; own.store = a->owner; own.is_tex = a->alias == 2;
+        if (own.is_tex) { own.a0 = own.a1 = 0; own.s0 = own.s1 = 0; }
+        else { own.a0 = a->a0 - a->heap_off; own.a1 = a->a1 - a->heap_off; }
+        char what[256];
+        describe_store(what, sizeof what, n, &own);
+        if (own.is_tex) {   /* a texture's levels were not kept on the alias copy */
+            char *comma = strstr(what, ", level");
+            if (comma) *comma = 0;
+        }
+        snprintf(buf, len, "%s, placed at heap bytes [%llu, %llu)", what, (unsigned long long)a->a0,
+                 (unsigned long long)a->a1);
+        return;
+    }
     if (a->mtl4_stage) {
         if (a->is_tex)
             snprintf(buf, len, "Metal 4 texture 0x%llx, levels [%llu,%llu), slices [%u,%u)",
@@ -2752,10 +2771,15 @@ static void report(fp_node *x, const fp_acc *xa, fp_node *y, const fp_acc *ya)
     if (!print && !marker) return;
 
     const char *prefix = certain ? "RACE" : "possible race";
-    char d1[256], d2[256], st[320], first[384], second[384], why[512];
+    char d1[256], d2[256], st[768], first[384], second[384], why[512];
     describe_node(d1, sizeof d1, f);
     describe_node(d2, sizeof d2, s);
-    describe_store(st, sizeof st, y, ya);
+    if (ya->alias) {   /* two resources placed over the same heap memory */
+        char sf_[384], ss_[384];
+        describe_store(sf_, sizeof sf_, f, fa);
+        describe_store(ss_, sizeof ss_, s, sa);
+        snprintf(st, sizeof st, "aliased heap memory: the first uses %s; the second uses %s", sf_, ss_);
+    } else describe_store(st, sizeof st, y, ya);
     if (fa->mtl4_stage && sa->mtl4_stage) {
         snprintf(first, sizeof first, "%s %s it: %s, %s stage", d1, rw_verb(fa->rw), via_name[fa->via],
                  fp4_stage_names[__builtin_ctz(fa->mtl4_stage)]);
@@ -2796,6 +2820,11 @@ static void report(fp_node *x, const fp_acc *xa, fp_node *y, const fp_acc *ya)
                      "no fence or event orders them");
         else
             snprintf(why, sizeof why, "no fence or event orders them");
+    }
+    if (ya->alias) {
+        size_t used = strlen(why);
+        snprintf(why + used, sizeof why - used, "; the two resources share heap memory, so they need the ordering one "
+                 "resource would (in D3D12, an aliasing barrier)");
     }
     const char *note = "one side waited on an event fencepost never saw signalled; the ordering may exist outside its view";
     if (print) {
@@ -3215,8 +3244,10 @@ static void scan(fp_ent *list, int *n, fp_node *y, const fp_acc *a, int *merged)
         int keep = 1;
         if (!x || (x->done_tick && x->done_tick < y->commit_tick) || y->aseq - e->aseq >= FP_W) keep = 0;
         else if (overlap(&e->a, a)) {
-            if (e->uid == y->uid) {
-                if (merged && same_range(&e->a, a) && !a->mtl4_stage) {
+            if (a->alias && e->a.owner == a->owner) {
+                /* the same resource: its own check covers this pair */
+            } else if (e->uid == y->uid) {
+                if (merged && same_range(&e->a, a) && !a->mtl4_stage && e->a.owner == a->owner) {
                     e->a.rw |= a->rw;
                     if (a->sl > e->a.sl) e->a.sl = a->sl;
                     *merged = 1;
@@ -3232,6 +3263,26 @@ static void scan(fp_ent *list, int *n, fp_node *y, const fp_acc *a, int *merged)
 }
 
 static int stale(const fp_ent *e);
+
+/* An access to a placed resource, as the bytes of its placement heap it may touch: a buffer's own
+ * range, a texture's whole allocation (its layout in memory is not known). Checked alongside the
+ * access itself; a conflict with the same resource is left to that check (scan() skips it). */
+static fp_acc alias_of(const fp_acc *a)
+{
+    fp_acc al = *a;
+    al.store = a->heap;
+    al.owner = a->store;
+    al.alias = a->is_tex ? 2 : 1;
+    al.is_tex = 0;
+    al.s0 = al.s1 = 0;
+    al.heap = NULL;
+    if (a->is_tex) { al.a0 = a->heap_off; al.a1 = a->heap_off + a->heap_size; }
+    else {
+        al.a0 = a->heap_off + MIN(a->a0, a->heap_size);
+        al.a1 = a->heap_off + MIN(a->a1, a->heap_size);
+    }
+    return al;
+}
 
 /* A full shadow list first sheds entries that cannot matter (R6): finished ones (stale()), and ones
  * ordered before a newer entry of another encoder that covers their range. Anything ordered after
@@ -3274,7 +3325,7 @@ static void check_access(fp_node *y, const fp_acc *a)
     scan(o->w, &o->nw, y, a, writes ? &merged : NULL);
     if (writes) scan(o->r, &o->nr, y, a, NULL);
     else if (o->nr && o->r[o->nr - 1].uid == y->uid && !a->mtl4_stage &&
-             same_range(&o->r[o->nr - 1].a, a)) merged = 1;
+             same_range(&o->r[o->nr - 1].a, a) && o->r[o->nr - 1].a.owner == a->owner) merged = 1;
     if (merged) return;
     fp_ent **list = writes ? &o->w : &o->r;
     int *n = writes ? &o->nw : &o->nr, *cap = writes ? &o->cw : &o->cr;
@@ -3491,7 +3542,13 @@ static void analyse(fp_node *y)   /* lock held; every edge source is analysed or
     if (y->kind != FPK_SIGNAL) g_st[ST_NODES]++;
     if (y->done_seen && !y->mtl4) pass_back(y);
     if (y->kind != FPK_SIGNAL && y->req_q && y->req_mark) check_barrier(y);
-    for (int i = 0; i < y->nacc; i++) check_access(y, &y->acc[i]);
+    for (int i = 0; i < y->nacc; i++) {
+        check_access(y, &y->acc[i]);
+        if (y->acc[i].heap) {   /* placed: also as heap memory, where other resources may overlap it */
+            fp_acc alias = alias_of(&y->acc[i]);
+            if (alias.a0 < alias.a1) check_access(y, &alias);
+        }
+    }
     if (g_trace_enabled) trace_analyse(y);
 }
 
@@ -4054,6 +4111,8 @@ typedef struct {
     uint64_t address, end, offset;
     uint32_t level, levels, slice, slices;
     int texture, shader_write;
+    void *heap;                  /* placement heap store, offset and allocated size (see placement()) */
+    uint64_t heap_off, heap_size;
 } fp4_resource;
 
 @interface FP4ResourceOwner : NSObject {
@@ -4155,6 +4214,31 @@ static fp4_resource fp4_install_resource(id resource, FP4ResourceOwner *owner, i
     return info;
 }
 
+/* A placement heap as a store, so resources placed over the same memory meet in it (the same key from
+ * both APIs). Automatic heaps are left out: their resources alias only after makeAliasable, and their
+ * heapOffset does not say where they lie. */
+static void *heap_store(id<MTLHeap> h)
+{
+    if (@available(macOS 26.0, *)) {
+        FP4ResourceOwner *existing = objc_getAssociatedObject(h, &g_fp4_resource_key);
+        if (existing) return existing->info.store;
+        FP4ResourceOwner *owner = [[FP4ResourceOwner alloc] init];
+        owner->device = (uintptr_t)h.device;
+        return fp4_install_resource(h, owner, 0).store;
+    }
+    return (void *)h;
+}
+
+static void placement(id<MTLResource> r, void **heap, uint64_t *off, uint64_t *size)
+{
+    *heap = NULL; *off = *size = 0;
+    id<MTLHeap> h = r.heap;
+    if (!h || h.type != MTLHeapTypePlacement) return;
+    *heap = heap_store(h);
+    *off = r.heapOffset;
+    *size = r.allocatedSize;
+}
+
 static fp4_resource fp4_buffer(id<MTLBuffer> b)
 {
     FP4ResourceOwner *existing = objc_getAssociatedObject(b, &g_fp4_resource_key);
@@ -4165,6 +4249,7 @@ static fp4_resource fp4_buffer(id<MTLBuffer> b)
     if ([b respondsToSelector:@selector(gpuAddress)]) owner->info.address = b.gpuAddress;
     uint64_t size = b.length, address = owner->info.address;
     if (size <= UINT64_MAX - address) owner->info.end = address + size;
+    placement(b, &owner->info.heap, &owner->info.heap_off, &owner->info.heap_size);
     return fp4_install_resource(b, owner, 1);
 }
 
@@ -4197,7 +4282,12 @@ static fp4_resource fp4_texture(id<MTLTexture> t)
         info->end = root.end;
         info->offset = parent.bufferOffset;
         info->texture = 0;
-    } else if (parent != t) info->store = fp4_texture(parent).store;
+        info->heap = root.heap; info->heap_off = root.heap_off; info->heap_size = root.heap_size;
+    } else if (parent != t) {
+        fp4_resource root = fp4_texture(parent);
+        info->store = root.store;
+        info->heap = root.heap; info->heap_off = root.heap_off; info->heap_size = root.heap_size;
+    } else placement(t, &info->heap, &info->heap_off, &info->heap_size);
     return fp4_install_resource(t, owner, 0);
 }
 
@@ -4251,7 +4341,8 @@ static int fp4_record_access(fp_node *n, fp4_resource r, uint64_t off, uint64_t 
     fp_acc a = {
         .store = r.store, .a0 = off, .a1 = end, .s0 = slice, .s1 = slice + slices,
         .is_tex = r.texture, .rw = rw, .via = via, .mtl4_stage = FP4_STAGE(stage),
-        .first_epoch = n->mtl4_epoch, .last_epoch = n->mtl4_epoch, .gpu_address = r.address
+        .first_epoch = n->mtl4_epoch, .last_epoch = n->mtl4_epoch, .gpu_address = r.address,
+        .heap = r.heap, .heap_off = r.heap_off, .heap_size = r.heap_size
     };
     if (r.texture) {
         a.a0 += r.level; a.a1 += r.level; a.s0 += r.slice; a.s1 += r.slice;
@@ -4644,8 +4735,12 @@ static int acc_buf(fp_node *n, id<MTLBuffer> b, uint64_t off, uint64_t end, int 
     if (end > len) end = len;
     if (off >= end) return -1;
     void *store = (void *)b;
-    if (@available(macOS 26.0, *)) store = fp4_buffer(b).store;
-    fp_acc a = { .store = store, .a0 = off, .a1 = end, .rw = rw, .sf = sf, .sl = sl, .via = via };
+    fp_acc a = { .a0 = off, .a1 = end, .rw = rw, .sf = sf, .sl = sl, .via = via };
+    if (@available(macOS 26.0, *)) {
+        fp4_resource r = fp4_buffer(b);
+        store = r.store; a.heap = r.heap; a.heap_off = r.heap_off; a.heap_size = r.heap_size;
+    } else placement(b, &a.heap, &a.heap_off, &a.heap_size);
+    a.store = store;
     record_store(n, &a, b, len);
     return n->nacc - 1;
 }
@@ -4667,9 +4762,13 @@ static int acc_tex(fp_node *n, id<MTLTexture> t, uint64_t level, uint64_t nlev, 
     if (t.buffer) return acc_buf(n, t.buffer, t.bufferOffset, UINT64_MAX, rw, sf, sl, via);
     if (t.hazardTrackingMode != MTLHazardTrackingModeUntracked) { __atomic_fetch_add(&g_st[ST_TRACKED], 1, __ATOMIC_RELAXED); return -1; }
     void *store = (void *)t;
-    if (@available(macOS 26.0, *)) store = fp4_texture(t).store;
-    fp_acc a = { .store = store, .a0 = level, .a1 = level + MAX(1, nlev), .s0 = slice, .s1 = slice + MAX(1, nsl),
+    fp_acc a = { .a0 = level, .a1 = level + MAX(1, nlev), .s0 = slice, .s1 = slice + MAX(1, nsl),
                  .is_tex = 1, .rw = rw, .sf = sf, .sl = sl, .via = via };
+    if (@available(macOS 26.0, *)) {
+        fp4_resource r = fp4_texture(t);
+        store = r.store; a.heap = r.heap; a.heap_off = r.heap_off; a.heap_size = r.heap_size;
+    } else placement(t, &a.heap, &a.heap_off, &a.heap_size);
+    a.store = store;
     record_store(n, &a, t, 0);
     return n->nacc - 1;
 }

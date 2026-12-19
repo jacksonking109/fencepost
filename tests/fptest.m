@@ -449,6 +449,54 @@ int main(void)
             for (int i = 0; i < 520; i++) cuse(b, t2, RD, i ? chain : nil, chain);
             cuse(b, t2, MTLResourceUsageWrite, chain, nil); [b commit];
             check("a held reader pushed out of a full resource history by 520 chained readers", 1, 0);
+
+            /* Placement heaps: resources placed over the same memory alias. qa and qb are still held. */
+            MTLResourceOptions popt = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
+            MTLSizeAndAlign bsa = [dev heapBufferSizeAndAlignWithLength:4096 options:popt];
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                          width:64 height:64 mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModePrivate;
+            td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+            MTLSizeAndAlign tsa = [dev heapTextureSizeAndAlignWithDescriptor:td];
+            NSUInteger step = MAX(MAX(bsa.size, bsa.align), MAX(tsa.size, tsa.align));
+            step = (step + tsa.align - 1) / tsa.align * tsa.align;
+            step = (step + bsa.align - 1) / bsa.align * bsa.align;
+            for (int k = 0; k < 6; k++) {
+                MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+                hd.type = MTLHeapTypePlacement;
+                hd.storageMode = MTLStorageModePrivate;
+                hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+                hd.size = 2 * step;
+                id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+                id<MTLBuffer> pa = [heap newBufferWithLength:4096 options:popt offset:0];
+                id<MTLBuffer> pb = [heap newBufferWithLength:4096 options:popt offset:k == 1 ? step : 0];
+                id<MTLTexture> ta = [heap newTextureWithDescriptor:td offset:0];
+                id<MTLTexture> tb = [heap newTextureWithDescriptor:td offset:0];
+                if (!heap || !pa || !pb || !ta || !tb) { fprintf(stderr, "fptest: placement heap setup failed\n"); exit(1); }
+                id<MTLFence> f = [dev newFence];
+                a = newcb(qa, 0);
+                if (k == 0 || k == 1) bfill(a, pa, 0, 4096, nil, nil);
+                if (k == 2) { bfill(a, pa, 0, 4096, nil, f); bfill(a, pb, 0, 4096, f, nil); }
+                if (k == 3) cuse(a, ta, MTLResourceUsageWrite, nil, nil);
+                if (k == 4) bfill(a, pa, 0, 4096, nil, nil);
+                if (k == 5) bfill(a, pa, 0, 4096, nil, nil);
+                [a commit];
+                b = newcb(qb, 0);
+                if (k == 0 || k == 1) bfill(b, pb, 0, 4096, nil, nil);
+                if (k == 3) cuse(b, tb, MTLResourceUsageWrite, nil, nil);
+                if (k == 4) cuse(b, ta, MTLResourceUsageWrite, nil, nil);
+                if (k == 5) bfill(b, pa, 0, 4096, nil, nil);
+                [b commit];
+                static const char *const names[] = {
+                    "two buffers placed over the same heap memory, unordered",
+                    "control: two buffers placed apart in one heap",
+                    "control: aliased buffers ordered by a fence",
+                    "two textures placed over the same heap memory, unordered",
+                    "a buffer and a texture placed over the same memory",
+                    "one placed buffer written twice: reported once" };
+                check(names[k], k == 1 || k == 2 ? 0 : 1, 0);
+            }
         }
 
         /* Which signal releases a wait. An event's value only rises, so the lowest satisfying value

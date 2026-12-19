@@ -41,6 +41,8 @@ WHY = {
     "copy-render": "no Metal 4 ordering covers Fragment -> Dispatch",
     "copy-render-async": "no Metal 4 ordering covers Fragment -> Dispatch",
     "rw-texture": "no Metal 4 ordering covers Dispatch -> Dispatch",
+    "alias-placed": "no Metal 4 ordering covers Blit -> Blit; the two resources share heap memory, so they need the "
+                    "ordering one resource would (in D3D12, an aliasing barrier)",
 }
 
 
@@ -128,7 +130,7 @@ def check_suite(arch, directory):
                  "store-depth-discard", "store-depth", "store-resolve-separate", "store-resolve-same",
                  "stitched", "stitched-load", "stitched-writer",
                  "mixed-3to4", "mixed-3to4-early", "mixed-4to3", "mixed-4to3-early",
-                 "event-churn",
+                 "event-churn", "alias-placed", "alias-barrier",
                  "consumer-buffer", "consumer-buffers", "consumer-commits",
                  "consumer-intervening", "chain-empty", "chain-before-blit", "chain-blit", "chain-fence",
                  "copy-compute", "copy-compute-async", "copy-render", "copy-render-async", "rw-texture"):
@@ -154,4 +156,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="fencepost-mtl4-races-") as directory:
         check_suite(args.arch, Path(directory))
-    print(f"{args.arch}: 61 Metal 4 verdicts {RUNS} times each, race ring dump and clean benchmark passed")
+    print(f"{args.arch}: 63 Metal 4 verdicts {RUNS} times each, race ring dump and clean benchmark passed")

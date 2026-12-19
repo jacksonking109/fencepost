@@ -757,6 +757,46 @@ static int run_rw_texture(id<MTLDevice> device)
 }
 
 API_AVAILABLE(macos(26.0))
+API_AVAILABLE(macos(26.0))
+static int run_alias(id<MTLDevice> device, NSString *mode)
+{
+    /* Two buffers placed over the same heap memory, filled by two encoders of one command buffer;
+     * "alias-barrier" orders them with a queue barrier. */
+    BOOL barrier = [mode isEqualToString:@"alias-barrier"];
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+    __attribute__((objc_precise_lifetime)) id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    MTLResourceOptions options = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
+    MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:64 options:options];
+    MTLHeapDescriptor *desc = [MTLHeapDescriptor new];
+    desc.type = MTLHeapTypePlacement; desc.storageMode = MTLStorageModePrivate;
+    desc.hazardTrackingMode = MTLHazardTrackingModeUntracked; desc.size = sa.size;
+    __attribute__((objc_precise_lifetime)) id<MTLHeap> heap = [device newHeapWithDescriptor:desc];
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> a = [heap newBufferWithLength:64 options:options offset:0];
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> b = [heap newBufferWithLength:64 options:options offset:0];
+    __attribute__((objc_precise_lifetime)) id<MTLResidencySet> residency =
+        [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:NULL];
+    if (!queue || !cb || !allocator || !heap || !a || !b || !residency) return fail("alias setup failed");
+    [residency addAllocation:heap];
+    [residency commit];
+    [queue addResidencySet:residency];
+    [cb beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> first = [cb computeCommandEncoder];
+    if (!first) return fail("alias encoder creation failed");
+    first.label = @"alias first";
+    [first fillBuffer:a range:NSMakeRange(0, 64) value:1];
+    [first endEncoding];
+    id<MTL4ComputeCommandEncoder> second = [cb computeCommandEncoder];
+    if (!second) return fail("alias encoder creation failed");
+    second.label = @"alias second";
+    if (barrier)
+        [second barrierAfterQueueStages:MTLStageBlit beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [second fillBuffer:b range:NSMakeRange(0, 64) value:2];
+    [second endEncoding];
+    [cb endCommandBuffer];
+    return commit_and_wait(queue, cb);
+}
+
 static int run(id<MTLDevice> device, NSString *mode)
 {
     BOOL split = [mode hasPrefix:@"commits"];
@@ -776,6 +816,7 @@ static int run(id<MTLDevice> device, NSString *mode)
     if ([mode hasPrefix:@"stitched"]) return run_stitched(device, mode);
     if ([mode hasPrefix:@"mixed-"]) return run_mixed_event(device, mode);
     if ([mode isEqualToString:@"event-churn"]) return run_event_churn(device);
+    if ([mode hasPrefix:@"alias-"]) return run_alias(device, mode);
     if ([mode hasPrefix:@"consumer-"] || [mode hasPrefix:@"chain-"]) return run_consumer_barriers(device, mode);
 
     id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
@@ -937,7 +978,7 @@ int main(int argc, const char **argv)
                         @"store-depth-discard", @"store-depth", @"store-resolve-separate", @"store-resolve-same",
                         @"stitched", @"stitched-load", @"stitched-writer",
                         @"mixed-3to4", @"mixed-3to4-early", @"mixed-4to3", @"mixed-4to3-early",
-                        @"event-churn",
+                        @"event-churn", @"alias-placed", @"alias-barrier",
                         @"consumer-buffer", @"consumer-buffers", @"consumer-commits",
                         @"consumer-intervening", @"chain-empty", @"chain-before-blit", @"chain-blit", @"chain-fence",
                         @"copy-compute", @"copy-compute-async", @"copy-render", @"copy-render-async", @"rw-texture"]

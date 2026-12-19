@@ -431,8 +431,11 @@ in Xcode. Metal 4 game capture under Wine and simultaneous native ends on the sa
 The summary reports blind spots where it can identify them.
 - **Argument buffers and residency sets:** resources reached only through them are invisible. Declared barriers cover
   the ordering, not the data.
-- **`useHeap`:** the resources inside a heap are not seen. Aliasing between resources placed in the same heap memory
-  is not modelled.
+- **`useHeap`:** the resources inside a heap are not seen.
+- **Aliasing:** resources placed in a placement heap are also checked as the heap bytes they occupy, on both APIs,
+  so two resources placed over the same memory need the ordering one resource would (in D3D12, an aliasing
+  barrier). A buffer covers its accessed byte range; a texture covers its whole allocation, since its memory layout
+  is unknown. Resources in automatic heaps are not checked for aliasing (`makeAliasable`).
 - **Direct compute bindings** count as reads: whether a kernel writes them needs its pipeline's reflection, and
   translation layers declare their writes with `useResource` (`FENCEPOST_BIND_MAYWRITE=1` changes this).
 - **Read+write `useResource`:** a kernel may or may not write the resource. Conflicts that rest only on such a "may
@@ -568,7 +571,7 @@ python3 -I tests/mtl4_overhead.py arm64 x86_64
 python3 -I tests/mtl4_overhead.py --trace-timing arm64 x86_64
 ```
 
-`tests/fptest.m` runs 59 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
+`tests/fptest.m` runs 65 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
 and idle commits. Cases include
 
 - a fence updated after the vertex stage while the write happens in the fragment stage;
@@ -579,6 +582,7 @@ and idle commits. Cases include
   the waiting command buffer is still held behind an uncommitted one on its queue;
 - an event signal more than 1,024 encoders after the producer;
 - a reader pushed out of a full resource history by 520 chained readers;
+- buffers and textures placed over the same heap memory, with controls for placements apart and a fence;
 - waits released by the lowest satisfying value, whichever signal was committed first, by a CPU set made
   earlier, or by either of two signals of the same value;
 - a waiter's completion, or a CPU `waitUntilSignaledValue`, passed back to the work before the signal, with
