@@ -164,7 +164,8 @@ sample count for each metric. A total requires a value for every selected frame.
 | CPU blocked | Sum of wall-clock time per frame, in milliseconds, in `waitUntilCompleted`, `waitUntilScheduled`, `waitUntilSignaledValue:timeoutMS:` and `nextDrawable`. Each call contributes its full duration to the frame active when it starts. Times on different CPU threads are added even if they overlap. A recorded frame with no calls contributes zero. JSON includes the same per-frame statistics in milliseconds for each observed selector under `cpu_blocked_by_selector`. |
 | CPU commit gaps | Difference between consecutive `cpu commit` instants in the same frame, in milliseconds, across all threads and queues. Each gap contributes one sample. A Metal 4 batch contributes one commit instant. Frames with fewer than two commits contribute no gaps. |
 
-The wait hooks install only when `FENCEPOST_TRACE` enables tracing. CPU blocked covers the four Metal calls
+The wait hooks install only when `FENCEPOST_TRACE` enables tracing, except `waitUntilSignaledValue:timeoutMS:`, which is
+always hooked because race analysis uses its result; it records timing only with tracing. CPU blocked covers the four Metal calls
 listed above. It omits Wine/NT waits, application semaphores and other waits outside those calls.
 
 Older traces without the `cpu_timing` flag in process metadata show `n/a` for encoded queue waits and CPU commit
@@ -510,13 +511,14 @@ Prebuilt (universal: Apple Silicon and x86_64/Rosetta, macOS 13+) on the
 macOS then refuses to load the library ("library load disallowed by system policy"); clear the mark after extracting:
 
 ```
-tar -xzf fencepost-0.3.1-macos.tar.gz
-xattr -dr com.apple.quarantine fencepost-0.3.1-macos
-DYLD_INSERT_LIBRARIES=$PWD/fencepost-0.3.1-macos/libfencepost.dylib  your-metal-program
+tar -xzf fencepost-0.4.0-macos.tar.gz
+xattr -dr com.apple.quarantine fencepost-0.4.0-macos
+DYLD_INSERT_LIBRARIES=$PWD/fencepost-0.4.0-macos/libfencepost.dylib  your-metal-program
 ```
 
 The archive also holds the trigger tools: `fencepost-trigger` (command line) and `Fencepost Trigger.app` (menu-bar
-hotkeys). The `xattr` line above clears them too.
+hotkeys), and `fencepost-compare.py` for comparing two traces (Python 3, no dependencies). The `xattr` line above
+clears them too.
 
 The library is signed ad hoc, not by an Apple developer ID; building it yourself (below) takes seconds.
 
@@ -529,7 +531,7 @@ below assume Apple silicon with Rosetta installed.
 ```sh
 git clone https://github.com/jacksonking109/fencepost && cd fencepost
 ./build.sh
-./build.sh release 0.3.1  # also build a stripped release archive
+./build.sh release 0.4.0  # also build a stripped release archive
 ```
 
 Run the detector, trace, ring, trigger and capture checks on each slice.
@@ -600,27 +602,28 @@ pipeline retries and simulated feedback errors. `mtl4frames --long` exercises fr
 
 ## Results so far
 
-**Metal 4 on arm64 and Rosetta (0.3.1).** All 61 race verdicts passed three times per slice.
+**Metal 4 on arm64 and Rosetta (0.4.0).** All 61 race verdicts passed three times per slice.
 The detector caught the missing barrier, wrong-stage barrier and premature event signal.
 The frame workload and the 10,000-draw benchmark produced zero race reports.
 
 ### Overhead
 
 Median CPU times from three runs per configuration. In the 0.3.0 release measurements, fencepost added
-69% per commit on arm64 and 62% under Rosetta. In the 0.3.1 runs, it added 38% and 35%, respectively.
+69% per commit on arm64 and 62% under Rosetta. In the 0.3.1 runs, it added 38% and 35%, respectively, and in the
+0.4.0 runs below 34% and 29%. The 0.4.0 changes do not touch this path; the difference is run-to-run noise.
 The draw workload changes a buffer address and a texture binding on every draw. The commit workload encodes four
 draws per submission. Pipeline builds use a warm shader cache. The x86_64 slice runs under Rosetta.
 
 | Slice | CPU measure | Without fencepost | With fencepost | Overhead |
 |---|---|---:|---:|---:|
-| arm64 | µs/draw | 0.0860 | 0.1065 | +24% |
-| arm64 | µs/commit | 4.7917 | 6.6250 | +38% |
-| arm64 | ms/pipeline (MTL4Compiler) | 0.0193 | 0.0223 | +16% |
-| arm64 | ms/pipeline (device) | 0.0133 | 0.0154 | +16% |
-| x86_64 | µs/draw | 0.1412 | 0.1780 | +26% |
-| x86_64 | µs/commit | 7.9580 | 10.7080 | +35% |
-| x86_64 | ms/pipeline (MTL4Compiler) | 0.0432 | 0.0461 | +7% |
-| x86_64 | ms/pipeline (device) | 0.0339 | 0.0366 | +8% |
+| arm64 | µs/draw | 0.0856 | 0.1050 | +23% |
+| arm64 | µs/commit | 4.9583 | 6.6250 | +34% |
+| arm64 | ms/pipeline (MTL4Compiler) | 0.0187 | 0.0216 | +16% |
+| arm64 | ms/pipeline (device) | 0.0135 | 0.0153 | +13% |
+| x86_64 | µs/draw | 0.1468 | 0.1758 | +20% |
+| x86_64 | µs/commit | 8.1250 | 10.4580 | +29% |
+| x86_64 | ms/pipeline (MTL4Compiler) | 0.0394 | 0.0449 | +14% |
+| x86_64 | ms/pipeline (device) | 0.0318 | 0.0353 | +11% |
 
 ### Earlier Metal 3 results
 
