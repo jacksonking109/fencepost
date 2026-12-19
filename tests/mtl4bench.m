@@ -29,6 +29,43 @@ static BOOL failure(NSString *operation, NSError *error)
     return NO;
 }
 
+/* MTL4BENCH_PLACED=1: every resource comes from one placement heap, apart from the others, so fencepost
+ * also checks each access as heap memory (aliasing) without finding a conflict. */
+static id<MTLHeap> g_heap;
+static NSUInteger g_heap_next;
+
+static void placedHeap(id<MTLDevice> device)
+{
+    if (!getenv("MTL4BENCH_PLACED")) return;
+    MTLHeapDescriptor *desc = [MTLHeapDescriptor new];
+    desc.type = MTLHeapTypePlacement;
+    desc.storageMode = MTLStorageModeShared;
+    desc.size = 16u << 20;
+    g_heap = [device newHeapWithDescriptor:desc];
+}
+
+static NSUInteger placeAt(MTLSizeAndAlign sa)
+{
+    NSUInteger offset = (g_heap_next + sa.align - 1) / sa.align * sa.align;
+    g_heap_next = offset + sa.size;
+    return offset;
+}
+
+static id<MTLTexture> benchTexture(id<MTLDevice> device, MTLTextureDescriptor *desc)
+{
+    if (!g_heap) return [device newTextureWithDescriptor:desc];
+    return [g_heap newTextureWithDescriptor:desc offset:placeAt([device heapTextureSizeAndAlignWithDescriptor:desc])];
+}
+
+static id<MTLBuffer> benchBuffer(id<MTLDevice> device, const void *bytes, NSUInteger length)
+{
+    if (!g_heap) return [device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared];
+    MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:length options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buffer = [g_heap newBufferWithLength:length options:MTLResourceStorageModeShared offset:placeAt(sa)];
+    if (buffer) memcpy(buffer.contents, bytes, length);
+    return buffer;
+}
+
 static void configureAttachment(MTLRenderPassColorAttachmentDescriptor *color, id<MTLTexture> target)
 {
     color.texture = target;
@@ -84,9 +121,12 @@ static BOOL runMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue, id<MTLRe
     NSError *error = nil;
     id<MTLResidencySet> residency = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
     if (!residency) return failure(@"residency set creation failed", error);
-    [residency addAllocation:vertexBuffer];
-    for (id<MTLTexture> target in targets) [residency addAllocation:target];
-    for (id<MTLTexture> texture in textures) [residency addAllocation:texture];
+    if (g_heap) [residency addAllocation:g_heap];
+    else {
+        [residency addAllocation:vertexBuffer];
+        for (id<MTLTexture> target in targets) [residency addAllocation:target];
+        for (id<MTLTexture> texture in textures) [residency addAllocation:texture];
+    }
     [residency commit];
     [queue addResidencySet:residency];
 
@@ -258,11 +298,12 @@ static int benchmark(BOOL metal4, BOOL commit_heavy, NSUInteger draws)
     id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
     if (!pipeline) { failure(@"render pipeline creation failed", error); return 1; }
 
+    if (metal4) placedHeap(device);
     float vertexData[2][3][4];
     memcpy(vertexData[0], vertices, sizeof(vertices));
     memcpy(vertexData[1], vertices, sizeof(vertices));
     __attribute__((objc_precise_lifetime)) id<MTLBuffer> vertexBuffer =
-        [device newBufferWithBytes:vertexData length:sizeof(vertexData) options:MTLResourceStorageModeShared];
+        benchBuffer(device, vertexData, sizeof(vertexData));
     NSUInteger size = commit_heavy ? 16 : 256;
     MTLTextureDescriptor *targetDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
         width:size height:size mipmapped:NO];
@@ -271,7 +312,7 @@ static int benchmark(BOOL metal4, BOOL commit_heavy, NSUInteger draws)
     NSMutableArray<id<MTLTexture>> *targets = [NSMutableArray new];
     NSUInteger slots = commit_heavy ? CommitSlots : 1;
     for (NSUInteger slot = 0; slot < slots; slot++) {
-        id<MTLTexture> target = [device newTextureWithDescriptor:targetDesc];
+        id<MTLTexture> target = benchTexture(device, targetDesc);
         if (!target) { failure(@"render target allocation failed", nil); return 1; }
         [targets addObject:target];
     }
@@ -280,8 +321,8 @@ static int benchmark(BOOL metal4, BOOL commit_heavy, NSUInteger draws)
         width:1 height:1 mipmapped:NO];
     sourceDesc.storageMode = MTLStorageModeShared;
     sourceDesc.usage = MTLTextureUsageShaderRead;
-    __attribute__((objc_precise_lifetime)) id<MTLTexture> first = [device newTextureWithDescriptor:sourceDesc];
-    __attribute__((objc_precise_lifetime)) id<MTLTexture> second = [device newTextureWithDescriptor:sourceDesc];
+    __attribute__((objc_precise_lifetime)) id<MTLTexture> first = benchTexture(device, sourceDesc);
+    __attribute__((objc_precise_lifetime)) id<MTLTexture> second = benchTexture(device, sourceDesc);
     if (!vertexBuffer || !first || !second) { failure(@"resource allocation failed", nil); return 1; }
     MTLRegion pixelRegion = MTLRegionMake2D(0, 0, 1, 1);
     [first replaceRegion:pixelRegion mipmapLevel:0 withBytes:colors[0] bytesPerRow:sizeof(colors[0])];

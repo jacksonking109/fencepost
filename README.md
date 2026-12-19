@@ -601,6 +601,8 @@ macOS session. Check the global hotkey by hand as described above.
 On a Metal 4 device, `mtl4bench metal4-commit` measures CPU time for small submissions with up to eight in
 flight, and `mtl4bench pipelines` times compute pipeline builds through `MTL4Compiler` and the device.
 `tests/mtl4_overhead.py` runs each with and without fencepost, three times per slice, and prints the medians.
+Set `MTL4BENCH_PLACED=1` to place the benchmark's resources in one placement heap, apart from each other, which
+adds the aliasing checks without a conflict.
 The debug build includes `out/libfencepost-testhooks.dylib` for testing trace records, retired queue signals,
 pipeline retries and simulated feedback errors. `mtl4frames --long` exercises frame chains over 512 frames.
 
