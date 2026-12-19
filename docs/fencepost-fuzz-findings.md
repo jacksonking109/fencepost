@@ -447,11 +447,53 @@ Validation of R1/R1b:
 - A 15-minute oracle run: 396,096 inputs, 113,015 CPU sets, 30,073 waits committed before their signal;
   VIOLATIONS 0, no blind-counter rises, no crash.
 
+**R5, M1 and R6 fixed (2026-12-19, Jackson approved all three).**
+
+- **R5 (6dafe07).** A wait whose releasing signal's record is lost (rotated out of the 64-entry history,
+  or its node recycled) settled with no edge and no mark, so a conflict with the producer was a certain
+  RACE. The waiting node is now uncertain, so its reports are possible. It still never binds to a newer
+  signal. Scenario 13 gives races 0, possible +1. The two test hooks for lost records now also check the mark.
+  `released_by()` and `cpu_saw_value()` already credit nothing when a record is lost.
+- **M1 (9c86225).** `mtl4_retire_waits` now picks the releaser as `ready()` does: the unique lowest-valued
+  candidate. It credits nothing on a tie, a lost record or a CPU value. `first_event_signal` had no other
+  caller and is gone. A GPU repro (`mtl4races`, a held producer on queue A signalling 2, a bare signal
+  of 1 on queue B, a waiter on C, a later writer on D) did not reach the bug. The held producer's queue wait
+  defers its analysis until the gate opens, so the producer is checked last and finds the writer itself.
+  The case is therefore a test hook, `mtl4frames --retire-source`, which the old code fails. A Metal 4
+  producer held only by long GPU work would hit it, but that needs timing-dependent GPU work. The
+  pool-exhaustion fixture counts the new hook's three skipped nodes (14, was 11).
+- **R6 (b66586a).** The earlier "not reproduced" verdict was wrong. Scenario 14's reader waited on the gate
+  before its read, so it was analysed last and found the write itself, and the eviction path was never
+  tested. Read first and held after, the reader stays in the list, and the old code gives 0 (want +1).
+  With 100 chained readers instead of 520 it gives +1, so the cap is the cause. `hist_trim()` now first drops
+  finished entries and entries ordered before a newer access of another encoder that covers them. It tries
+  the next entry and the newest one, which catches chains. If the list is still over 3/4 full, the oldest
+  part goes and is counted (`history_drops`, a summary line and a trace field). Many truly unordered
+  accesses to one resource can still overflow it, but now visibly. fptest has the case (59 checks); with
+  the subsumption step disabled it fails, races 0/1.
+  - Argument for the drop: if e is ordered before a newer f that covers it, anything ordered after f is
+    ordered after e (ancestor sets and `order_tick` both propagate along edges). Anything not ordered after
+    f conflicts with f and is reported against f. Only which pair is named changes.
+  - The generator never reaches 512 accesses on one resource. `CAP=8 fuzz/build.sh races` builds
+    `fuzz_races_cap8`, which trims constantly. The oracle checks it for false positives and the mutants
+    for missed races.
+
+Validation:
+- Scenarios 1–18: 5, 8, 11, 14, 15 and 17 give +1; 13 gives possible +1; all others give 0.
+- The README suite passes on both slices (fptest 59/59, 61 Metal 4 verdicts, safety, capture, compare).
+- Mutants 1–8 are all caught (60 s each: VIOLATIONS 16,313, 9,056, 4,779, 9,649, 6,458, 4,414, 4,709,
+  2,330). With the 8-entry cap, mutants 1, 4 and 8 are caught too (30 s: 8,573, 5,061, 1,274). That shows
+  trimming does not blind the detector to these races. It is not a per-race recall comparison.
+- Oracle: 15 minutes at the normal cap (501,760 inputs, 124,952 CPU sets, 46,174 waits committed before
+  their signal) and 10 minutes at cap 8 (326,946 inputs). VIOLATIONS 0 in both, no blind-counter rises,
+  no crash.
+
 ## Still to do
 - Race-detector oracle: done for Metal 3 (sections 5 and 7). Left out: shared fences with several
   updaters, parallel render encoders, Metal 4 (including the Metal 4 twins of 5a and 5c, queue-level
   waits, unexamined).
-- Audit findings (section 7): R1–R4 fixed; R5 and R6 not approved; M1 (Metal 4) to decide.
+- Audit findings (section 7): R1–R6 and M1 fixed.
+- A GPU repro for M1 (a Metal 4 producer held by work, not by a queue wait).
 - Generator: a `waitUntilSignaledValue` operation (R1b coverage); more R1 shapes (completion seen, then commit).
 - A blind-spot counter for queues past `FP_MAXQ` (currently silent).
 - The Metal 4 path (mtl4test/mtl4races operations) in the generator.
