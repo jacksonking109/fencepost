@@ -1,6 +1,6 @@
 # fencepost fuzzing: findings
 
-Plan: `~/wine-lab/docs/fencepost-fuzz-plan.md`. Harnesses in `fuzz/`, built by `fuzz/build.sh <target>`
+Harnesses in `fuzz/`, built by `fuzz/build.sh <target>`
 (Homebrew llvm clang, arm64, libFuzzer + ASan + UBSan, `-fno-sanitize-recover=undefined`).
 Seeds in `fuzz/seeds/<target>`; copy them into `fuzz/corpus/<target>` (untracked) before a run.
 
