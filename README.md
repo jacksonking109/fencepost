@@ -371,12 +371,17 @@ logs a line for every manual request it queues or refuses, with the reason.
 
 ### Hotkey helper
 
-Run `./build.sh`, then `open "out/Fencepost Trigger.app"`. Choose **Save timeline now** in the **FP** menu
-or press **Control–Option–Command–F**. Both target the frontmost app's process. If the helper itself is
+Run `./build.sh`, then `open "out/Fencepost Trigger.app"`. A fence icon appears in the menu bar. Choose
+**Save timeline now** in its menu or press **Control–Option–Command–F**. Both target the frontmost app's process. If the helper itself is
 frontmost or there is no frontmost app, the request goes to all traced processes. The global hotkey takes
 that combination away from the game while the app runs. If macOS can't register it, the menu shows
 **Global hotkey unavailable**. The hotkeys only work while the app runs: a traced process with a trigger or capture
 file logs a line at startup if the app isn't running.
+
+The icon gets a dot while any program runs with fencepost loaded, and the menu lists them by name and
+pid. A tick or an exclamation mark shows for a second after a request is saved or fails. Each traced
+process keeps a small file in `/tmp/fencepost-live-<uid>/` for this and removes it at exit; the app clears
+files left by a crash.
 
 To change the hotkey or the trigger path, run these commands and restart the app. Use `ctrl`, `opt`, `cmd`
 and `shift` with a key from `f1`–`f19`, `a`–`z` or `0`–`9`.

@@ -26,6 +26,14 @@ static inline const char *capture_default_path(char buffer[64])
     return buffer;
 }
 
+/* Each traced process keeps a file named after its pid here, holding its executable's path, so the
+ * menu-bar app can show what is being traced. */
+static inline const char *live_dir_path(char buffer[64])
+{
+    snprintf(buffer, 64, "/tmp/fencepost-live-%u", getuid());
+    return buffer;
+}
+
 static inline int trigger_time_newer(struct timespec a, struct timespec b)
 {
     return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);

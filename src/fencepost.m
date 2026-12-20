@@ -9001,6 +9001,43 @@ static void trace_init(const char *path)
     atexit(final_summary);
 }
 
+#ifndef FENCEPOST_FUZZ
+static char g_live_marker[96];
+static pid_t g_live_pid;
+
+/* A forked child that never execs inherits this atexit handler, so only the owner removes the marker. */
+static void live_marker_remove(void)
+{
+    if (g_live_marker[0] && getpid() == g_live_pid) unlink(g_live_marker);
+}
+
+/* Tells Fencepost Trigger.app this process is traced. The file holds the executable's path, so the app
+ * can tell a stale marker (the process died, or exec'd a program without fencepost) from a live one.
+ * Written to a temporary name and renamed, so the app never reads half a path. Failures are ignored. */
+static void live_marker_create(void)
+{
+    char dir[64], path[PROC_PIDPATHINFO_MAXSIZE], temp[96];
+    struct stat st;
+    live_dir_path(dir);
+    if (mkdir(dir, 0700) == -1 && errno != EEXIST) return;
+    if (lstat(dir, &st) == -1 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return;
+    if (proc_pidpath(getpid(), path, sizeof path) <= 0) return;
+    snprintf(temp, sizeof temp, "%s/.new.XXXXXX", dir);
+    int fd = mkstemp(temp);
+    if (fd == -1) return;
+    int ok = dprintf(fd, "%s\n", path) > 0;
+    ok = close(fd) == 0 && ok;
+    g_live_pid = getpid();
+    snprintf(g_live_marker, sizeof g_live_marker, "%s/%d", dir, (int)g_live_pid);
+    if (!ok || rename(temp, g_live_marker) == -1) {
+        unlink(temp);
+        g_live_marker[0] = 0;
+        return;
+    }
+    atexit(live_marker_remove);
+}
+#endif
+
 /* Fuzz harnesses #include this file and call the pieces they need themselves. */
 #ifndef FENCEPOST_FUZZ
 __attribute__((constructor))
@@ -9038,6 +9075,9 @@ static void fp_init(void)
     if ((p = getenv("FENCEPOST_BIND_MAYWRITE"))) g_bind_maywrite = atoi(p);
     if ((p = getenv("FENCEPOST_MTL4_RW"))) g_mtl4_rw_possible = !strcmp(p, "possible");
     if ((p = getenv("FENCEPOST_CHAIN"))) g_chain_frame = atol(p);
+#ifndef FENCEPOST_FUZZ
+    live_marker_create();
+#endif
 }
 
 /* For tests and tools: dlsym these. out[] gets ST_COUNT counters (see the enum). */
