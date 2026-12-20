@@ -705,8 +705,10 @@ The frame workload and the 10,000-draw benchmark produced zero race reports.
 Median CPU times from three runs per configuration. In the 0.3.0 release measurements, fencepost added
 69% per commit on arm64 and 62% under Rosetta; in 0.3.1, 38% and 35%; in 0.4.0, 34% and 29%. The percentages
 move with the run-to-run spread of the without-fencepost baseline, which is about 7% under Rosetta. Run
-alternately, six times each under Rosetta, 0.4.1 cost the same per draw as 0.4.0 and about 3% more per commit
-(10.73 against 10.44 µs). The draw workload changes a buffer address and a texture binding on every draw. The
+alternately under Rosetta, 0.4.1 and 0.4.0 showed no measurable difference per draw or per commit: in two
+such runs the per-commit medians differed by 3% one way and 2% the other, inside the spread. A Time Profiler
+run of the commit benchmark puts about 5% of fencepost's own cost in the race checks; the rest is tracking
+encoders, commits and argument tables. The draw workload changes a buffer address and a texture binding on every draw. The
 commit workload encodes four draws per submission. Pipeline builds use a warm shader cache. The x86_64 slice runs
 under Rosetta.
 
