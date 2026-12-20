@@ -9,13 +9,15 @@ From a source checkout on a Mac with the macOS 26 SDK, run the bundled detector 
 
 ```sh
 ./build.sh
-export FP_LIB="$PWD/out/libfencepost.dylib"
-DYLD_INSERT_LIBRARIES="$FP_LIB" out/fptest
-DYLD_INSERT_LIBRARIES="$FP_LIB" /path/to/your-metal-program
-FENCEPOST_TRACE=/tmp/fencepost.json DYLD_INSERT_LIBRARIES="$FP_LIB" /path/to/your-metal-program
+out/fencepost run out/fptest                          # the bundled detector checks
+out/fencepost run /path/to/your-metal-program
+out/fencepost run --trace /path/to/your-metal-program # also a Perfetto timeline per process
 ```
 
-Reports go to stderr. Open the JSON in Perfetto to inspect the timeline. Prebuilt binaries are available under [Download](#download).
+`fencepost run` injects the library, writes each process's reports to its own log and prints a digest of every
+process's summary when the program exits (see [The fencepost command](#the-fencepost-command)). Injecting the library
+yourself with `DYLD_INSERT_LIBRARIES` works too; reports then go to stderr. Open a timeline JSON in Perfetto.
+Prebuilt binaries are available under [Download](#download).
 
 ```
 fencepost: RACE read-after-write on texture 64x64, pixel format 70, 1 levels 0x7ff6cb75e1c0, level 0, slice 0
@@ -91,6 +93,43 @@ fencepost: CHAIN frame 300: 4 encoders; the longest chain the synchronisation fo
 
 A program that does not present, or wants its own frame boundaries, calls `fencepost_frame(commandBuffer)` (found with
 `dlsym` like `fencepost_barrier`); from its first call, presents no longer end frames.
+
+## The fencepost command
+
+`fencepost` sits next to the library (in `out/` or the release folder) and wraps the pieces:
+
+```
+fencepost run [options] [--] program [args]   run a program with fencepost injected
+fencepost trigger [reason] [--pid N]          save a timeline dump from processes run with --ring
+fencepost capture [reason] [--pid N]          start an Xcode capture in processes run with --capture
+fencepost compare A.json B.json               compare two timelines
+```
+
+`fencepost run` options:
+
+| Option | Meaning |
+|---|---|
+| `--out DIR` | where logs, timelines and captures go (default `~/Library/Logs/fencepost/<date>-<time>`) |
+| `--stderr` | reports on stderr as they happen, instead of `<out>/fp-<pid>.log` and the exit digest |
+| `--trace` | stream a timeline per process (`FENCEPOST_TRACE`) |
+| `--ring N` | keep the last N frames and dump them on a race, GPU error, spike or request (`FENCEPOST_RING`) |
+| `--capture`, `--capture-on LIST` | Xcode captures on request, or also automatically on `race`, `gpu-error`, `spike` |
+| `--no-app` | don't open Fencepost Trigger.app (by default `--ring` and `--capture` open it for the hotkeys) |
+| `--arch arm64\|x86_64` | run one slice of a universal program |
+| `-e VAR=VALUE` | any other [knob](#knobs-environment), repeatable |
+| `--dry-run` | print the command it would run |
+
+It sets the variables only for the program it starts, so macOS doesn't strip them on the way. It warns when they
+would be stripped anyway: a script (its interpreter starts first) or a system binary. For a game under Wine, point
+it at Wine's own `wine` binary, not a launcher script:
+
+```sh
+fencepost run --ring 120 -- /path/to/Wine.app/Contents/bin/wine game.exe
+```
+
+Every Wine process gets its own log. A Wine process inherits the environment of the Wine process that starts it,
+so a game launched by a Steam that was already running without fencepost isn't traced: quit Wine first and start
+the launcher itself through `fencepost run`.
 
 ## Timeline (FENCEPOST_TRACE)
 
@@ -451,6 +490,8 @@ The summary reports blind spots where it can identify them.
 - **Read+write `useResource`:** a kernel may or may not write the resource. Conflicts that rest only on such a "may
   write" are reported as *possible*, not as races.
 - **Parallel render encoders** are outside Metal 3 race analysis.
+- **Queues:** the first 32 command queues (Metal 3 and Metal 4 together) are tracked for the life of the process.
+  Command buffers on any later queue are not checked; fencepost logs when that starts and the summary counts them.
 - **Resource history:** each resource keeps up to 512 reads and 512 writes for later checks (`FENCEPOST_HISTORY`).
   A full list first drops finished entries and entries ordered before a newer access that covers them. If it is
   still over three quarters full, the oldest entries go: later accesses are not checked against them, and the
@@ -557,12 +598,12 @@ macOS then refuses to load the library ("library load disallowed by system polic
 ```
 tar -xzf fencepost-0.4.0-macos.tar.gz
 xattr -dr com.apple.quarantine fencepost-0.4.0-macos
-DYLD_INSERT_LIBRARIES=$PWD/fencepost-0.4.0-macos/libfencepost.dylib  your-metal-program
+fencepost-0.4.0-macos/fencepost run your-metal-program
 ```
 
 The archive also holds the trigger tools: `fencepost-trigger` (command line) and `Fencepost Trigger.app` (menu-bar
 hotkeys), and `fencepost-compare.py` for comparing two traces (Python 3, no dependencies). The `xattr` line above
-clears them too.
+clears them too. Releases before 0.4.1 have no `fencepost` command: set `DYLD_INSERT_LIBRARIES` to the library.
 
 The library is signed ad hoc, not by an Apple developer ID; building it yourself (below) takes seconds.
 

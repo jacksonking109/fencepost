@@ -2,7 +2,7 @@
 # Builds libfencepost.dylib, the test programs and the trigger helpers, all universal (arm64 + x86_64: the
 # x86_64 slice is the one Wine under Rosetta loads), signed ad hoc.
 #   ./build.sh                 build into out/
-#   ./build.sh release 0.4.0   also out/fencepost-0.4.0-macos.tar.gz: the dylib, fencepost-trigger and
+#   ./build.sh release 0.4.0   also out/fencepost-0.4.0-macos.tar.gz: the dylib, the fencepost command, fencepost-trigger and
 #                              Fencepost Trigger.app without debug information (it holds local paths),
 #                              fencepost-compare.py, README.md, LICENSE
 set -e
@@ -31,6 +31,7 @@ clang $FLAGS -fobjc-arc -o out/mtl4bench tests/mtl4bench.m -framework Metal -fra
 clang $FLAGS -fobjc-arc -o out/mtl4frames tests/mtl4frames.m -framework Metal -framework Foundation -framework QuartzCore
 clang $FLAGS -fobjc-arc -o out/mtl4races tests/mtl4races.m -framework Metal -framework Foundation
 clang $FLAGS -o out/fencepost-trigger tools/trigger/fencepost-trigger.c
+cp tools/fencepost tools/fencepost-compare.py out/ && chmod +x out/fencepost
 app='out/Fencepost Trigger.app'
 mkdir -p "$app/Contents/MacOS"
 # Built outside the bundle so its debug symbols (out/fencepost-trigger-app.dSYM) stay out of the app.
@@ -65,7 +66,8 @@ if [[ $1 == release ]]; then
     v=${2:?usage: ./build.sh release VERSION}
     d=out/fencepost-$v-macos
     rm -rf $d && mkdir -p $d
-    cp out/libfencepost.dylib out/fencepost-trigger tools/fencepost-compare.py README.md LICENSE $d/
+    cp out/libfencepost.dylib out/fencepost-trigger tools/fencepost tools/fencepost-compare.py README.md LICENSE $d/
+    sed -i '' "s/^VERSION=dev$/VERSION=$v/" $d/fencepost
     cp -R "$app" $d/
     rapp="$d/Fencepost Trigger.app"
     /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $v" "$rapp/Contents/Info.plist"

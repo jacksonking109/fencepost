@@ -1,0 +1,180 @@
+#!/bin/zsh
+# fencepost: one entry point for the detector and its helpers.
+#   fencepost run [options] [--] program [args]   run a program with fencepost injected
+#   fencepost trigger [reason] [--pid N]          save a timeline dump from FENCEPOST_RING processes
+#   fencepost capture [reason] [--pid N]          start an Xcode capture in FENCEPOST_CAPTURE processes
+#   fencepost compare A.json B.json [...]         compare two traces (fencepost-compare.py)
+#   fencepost version
+# Lives next to libfencepost.dylib, fencepost-trigger and Fencepost Trigger.app (out/ or the release folder).
+emulate -L zsh
+setopt no_unset pipe_fail
+
+VERSION=dev
+here=${0:A:h}
+dylib=$here/libfencepost.dylib
+app="$here/Fencepost Trigger.app"
+
+die() { print -u2 -- "fencepost: $*"; exit 2 }
+note() { print -u2 -- "fencepost: $*" }
+
+usage_run() {
+    cat <<'EOF'
+usage: fencepost run [options] [--] program [args]
+
+Runs program with libfencepost.dylib injected. Reports from every process go to
+<out>/fp-<pid>.log, and a digest of each process's final summary is printed at exit.
+
+  --out DIR         where logs, traces and captures go
+                    (default ~/Library/Logs/fencepost/<date>-<time>)
+  --stderr          print reports to stderr as they happen instead of into log files
+  --trace           stream a Perfetto timeline per process to <out>/trace-<pid>.json
+  --ring N          keep the last N frames and dump them on a race, GPU error, spike or
+                    request (hotkey, `fencepost trigger`) to <out>/ring-*.json
+  --capture         allow Xcode captures on request (hotkey, `fencepost capture`), saved
+                    under <out>; sets MTL_CAPTURE_ENABLED=1, which costs CPU time
+  --capture-on LIST also capture automatically on race, gpu-error and/or spike (comma-separated)
+  --no-app          don't open Fencepost Trigger.app for --ring or --capture hotkeys
+  --arch SLICE      run the arm64 or x86_64 slice of a universal program
+  -e VAR=VALUE      any other fencepost knob, e.g. -e FENCEPOST_HISTORY=2048 (repeatable)
+  --dry-run         print what would run and exit
+
+Examples:
+  fencepost run ./my-metal-app
+  fencepost run --ring 120 -- /path/to/wine game.exe
+EOF
+}
+
+# Is the program something macOS strips DYLD_* variables from? Returns a reason, or nothing.
+stripped_reason() {
+    local p=$1
+    if [[ -f $p && -r $p ]] && [[ $(head -c 2 -- "$p" 2>/dev/null) == '#!' ]]; then
+        print -- "it is a script, and its interpreter ($(head -1 -- "$p" | cut -c3- | awk '{print $1}')) is started first"
+        return
+    fi
+    case $p in
+        /bin/*|/sbin/*|/usr/bin/*|/usr/sbin/*|/usr/libexec/*|/System/*)
+            print -- "it is a protected system binary" ;;
+    esac
+}
+
+digest() {
+    local out=$1 f any=0
+    for f in $out/fp-*.log(N); do
+        grep -q '^fencepost: final:' $f || continue
+        any=1
+        local pid=${${f:t:r}#fp-}
+        print -u2 -- "--- process $pid ($f)"
+        # The last final summary block: its "final:" line and the indented lines after it.
+        awk '/^fencepost: final:/ { n = 0; keep = 1 } keep && (/^fencepost: final:/ || /^fencepost:   /) { b[n++] = $0; next }
+             keep { keep = 0 } END { for (i = 0; i < n; i++) print b[i] }' $f >&2
+        local races=$(grep -c '^fencepost: RACE' $f || true) poss=$(grep -c '^fencepost: possible' $f || true)
+        if (( races + poss )); then
+            print -u2 -- "    first reports:"
+            grep -E '^fencepost: (RACE|possible)' $f | head -5 | cut -c1-200 | sed 's/^/      /' >&2
+        fi
+    done
+    if (( ! any )); then
+        note "no process wrote a final summary (no Metal work seen, or the processes did not exit normally)"
+        local logs=($out/fp-*.log(N))
+        if (( ${#logs} )); then note "logs: ${(j:, :)logs[1,5]}"; fi
+    fi
+    local dumps=($out/ring-*.json(N) $out/*.gputrace(N/))
+    if (( ${#dumps} )); then note "dumps and captures: ${#dumps} in $out"; fi
+    return 0
+}
+
+cmd_run() {
+    local out= to_stderr=0 trace=0 ring= capture=0 capture_on= no_app=0 slice= dry=0
+    local -a knobs
+    while (( $# )); do
+        case $1 in
+            --out) (( $# > 1 )) || die "--out needs a directory"; out=$2; shift 2 ;;
+            --stderr) to_stderr=1; shift ;;
+            --trace) trace=1; shift ;;
+            --ring) [[ ${2:-} == <1-> ]] || die "--ring needs a frame count"; ring=$2; shift 2 ;;
+            --capture) capture=1; shift ;;
+            --capture-on) (( $# > 1 )) || die "--capture-on needs race, gpu-error and/or spike"
+                          capture=1; capture_on=$2; shift 2 ;;
+            --no-app) no_app=1; shift ;;
+            --arch) [[ ${2:-} == (arm64|x86_64) ]] || die "--arch takes arm64 or x86_64"; slice=$2; shift 2 ;;
+            -e) [[ ${2:-} == [A-Za-z_]*=* ]] || die "-e takes VAR=VALUE"; knobs+=($2); shift 2 ;;
+            --dry-run) dry=1; shift ;;
+            -h|--help) usage_run; return 0 ;;
+            --) shift; break ;;
+            -*) die "unknown option $1 (fencepost run --help)" ;;
+            *) break ;;
+        esac
+    done
+    (( $# )) || { usage_run >&2; exit 2 }
+    [[ -f $dylib ]] || die "libfencepost.dylib not found next to this script ($here)"
+    (( trace && ${#ring} )) && die "--trace streams one timeline; --ring keeps frames for dumps. Pick one."
+
+    local prog=$1
+    [[ $prog == */* ]] || prog=$(whence -p -- $prog) || die "$1: command not found"
+    local why=$(stripped_reason $prog)
+    [[ -n $why ]] && note "warning: macOS removes DYLD_INSERT_LIBRARIES from $prog because $why, so" \
+        "fencepost will not load. Run the Metal program's own binary instead (for a script, export" \
+        "DYLD_INSERT_LIBRARIES inside it, just before it starts that binary)."
+
+    [[ -n $out ]] || out=$HOME/Library/Logs/fencepost/$(date +%Y%m%d-%H%M%S)
+    local -a env_args=(DYLD_INSERT_LIBRARIES=$dylib)
+    (( to_stderr )) || env_args+=(FENCEPOST_LOG=$out/fp-%p.log)
+    (( trace )) && env_args+=(FENCEPOST_TRACE=$out/trace-%p.json)
+    [[ -n $ring ]] && env_args+=(FENCEPOST_RING=$ring FENCEPOST_TRACE=$out/ring)
+    if (( capture )); then
+        env_args+=(MTL_CAPTURE_ENABLED=1 FENCEPOST_CAPTURE=$out/capture)
+        [[ -n $capture_on ]] && env_args+=(FENCEPOST_CAPTURE_ON=$capture_on)
+    fi
+    env_args+=($knobs)
+
+    local -a launch=(/usr/bin/env $env_args)
+    # arch -e sets the variables after arch itself starts, so they reach the program.
+    if [[ -n $slice ]]; then
+        launch=(/usr/bin/arch -arch $slice)
+        local kv; for kv in $env_args; do launch+=(-e $kv); done
+    fi
+
+    if (( dry )); then
+        print -r -- ${(q-)launch} ${(q-)prog} ${(q-)@[2,-1]}
+        return 0
+    fi
+    mkdir -p -- $out || die "cannot create $out"
+    if (( (capture || ${#ring}) && ! no_app )) && ! pgrep -xq "Fencepost Trigger"; then
+        if [[ -d $app ]]; then
+            open -g -- $app && note "opened Fencepost Trigger.app for the hotkeys (ctrl+opt+cmd+F timeline, ctrl+opt+cmd+C capture)"
+        else
+            note "Fencepost Trigger.app not found next to this script: hotkeys won't work; use fencepost trigger / capture"
+        fi
+    fi
+    if [[ ${prog:t} == wine* ]] && pgrep -xq wineserver; then
+        note "Wine is already running: programs it starts itself (a launcher's games, say) are not traced"
+    fi
+    (( to_stderr )) || note "reports go to $out/fp-<pid>.log; a digest follows when the program exits"
+
+    local rc=0
+    $launch $prog "${@[2,-1]}" || rc=$?
+    (( to_stderr )) || digest $out
+    note "program exited with status $rc; output in $out"
+    return $rc
+}
+
+cmd_trigger() {
+    [[ -x $here/fencepost-trigger ]] || die "fencepost-trigger not found next to this script"
+    exec $here/fencepost-trigger "$@"
+}
+
+cmd_compare() {
+    [[ -f $here/fencepost-compare.py ]] || die "fencepost-compare.py not found next to this script"
+    exec python3 -I $here/fencepost-compare.py "$@"
+}
+
+case ${1:-} in
+    run) shift; cmd_run "$@" ;;
+    trigger) shift; cmd_trigger "$@" ;;
+    capture) shift; cmd_trigger --capture "$@" ;;
+    compare) shift; cmd_compare "$@" ;;
+    version|--version) print -- "fencepost $VERSION ($dylib)" ;;
+    ""|-h|--help|help)
+        sed -n '2,8p' $0 | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command $1 (fencepost --help)" ;;
+esac
