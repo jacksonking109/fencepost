@@ -25,6 +25,7 @@
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <libproc.h>
 #include <Block.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -61,7 +62,7 @@
 #define FP_EVHIST       64
 #define FP_SIGMAP       (1 << 14)
 #ifndef FP_ENTCAP
-#define FP_ENTCAP       512   /* -DFP_ENTCAP=8 in a fuzz build exercises hist_trim() */
+#define FP_ENTCAP       512   /* default; -DFP_ENTCAP=8 in a fuzz build exercises hist_trim() */
 #endif
 #define FP_PEND_TIMEOUT 256             /* commits and CPU event sets a node may wait for an event signal */
 #define FP_HOOKCLS      8
@@ -91,7 +92,8 @@ enum { ST_RACE_UNIQ, ST_POSS_UNIQ, ST_RACE_HITS, ST_POSS_HITS, ST_NODES, ST_ACCE
        ST_OBJS, ST_OBJ_DROPS, ST_ANALYSIS_NS,
        ST_FRAMES, ST_FRAME_ENC, ST_FRAME_CHAIN, ST_GPU_IDLE,   /* last finished frame's encoders and chain */
        ST_EVENT_LOOKUP_MISSES, ST_EVENT_UNKNOWN_SIGNALS,
-       ST_NODE_POOL_EXHAUSTED, ST_ABANDONED_ENCODERS, ST_HIST_DROPS, ST_COUNT };
+       ST_NODE_POOL_EXHAUSTED, ST_ABANDONED_ENCODERS, ST_HIST_DROPS,
+       ST_INDIRECT, ST_INDIRECT_EMPTY, ST_INDIRECT_ACC, ST_COUNT };
 
 typedef struct { uint64_t w[FP_WORDS]; } fp_bits;
 
@@ -150,7 +152,7 @@ typedef struct fp_node {
     uint8_t done_seen;              /* done_tick came from this node's own Completed handler */
     int kind, state, idx;           /* state: 1 encoding, 2 ended, 3 committed, 4 analysed */
     _Atomic uint64_t open_uid;      /* nonzero while an encoder owns the slot */
-    uint8_t uncertain, exempt, mtl4, mtl4_drawn;   /* mtl4_drawn: a draw or dispatch was encoded */
+    uint8_t uncertain, exempt, mtl4, mtl4_drawn, heap_used;   /* heap_used: useHeap on this encoder */   /* mtl4_drawn: a draw or dispatch was encoded */
     uint8_t mtl4_has_attachment, mtl4_render_options;
     fp_deferred_att *deferred_att; int ndeferred_att, cdeferred_att;
     char label[64];
@@ -185,7 +187,7 @@ typedef struct {
     uint64_t uid, enq, commit_tick;
     void *cb;
     struct fp_queue *q;
-    int state, nenc, mtl4, mtl4_resident;
+    int state, nenc, mtl4, resident;
     unsigned open_slot;
     fp_item *it; int nit, cit;
     char label[48];
@@ -204,8 +206,8 @@ typedef struct fp_queue {
     uint64_t mtl4_wait_ticket, mtl4_last_node, mtl4_event_completed_through;
     fp4_prefixes *mtl4_prefixes;
     struct fp_trace_cb *mtl4_last_trace;
-    void **mtl4_residency;
-    int mtl4_nresidency, mtl4_cresidency;
+    void **residency;   /* residency sets added to the queue */
+    int nresidency, cresidency;
     fp_queue_signal *mtl4_signals;
     int mtl4_sig_first, mtl4_nsignals, mtl4_csignals;
 } fp_queue;
@@ -252,6 +254,13 @@ static int g_mtl4_test_reflection_fail, g_mtl4_test_reflection_failed;
 #endif
 static FILE *g_out;
 static long g_max_reports = 200, g_printed;
+/* FENCEPOST_HISTORY: entries per resource list before hist_trim() runs. */
+static int g_entcap = FP_ENTCAP;
+
+/* Resources that lost the most history to hist_trim(), for the summary (space-saving top list:
+ * a new resource takes the smallest slot and inherits its count, so counts can overstate). */
+#define FP_DROP_TOP 5
+static struct { void *key; long n; char name[112]; } g_drop_top[FP_DROP_TOP];
 static int g_show_possible = 1, g_summary_secs = 10, g_started, g_bind_maywrite, g_mtl4_rw_possible;
 static time_t g_last_summary;
 static long g_last_summary_hits = -1, g_last_summary_frames;
@@ -448,7 +457,7 @@ static fp_node *node_new(int kind)   /* lock held */
     memset(n->mtl4_last, 0, sizeof n->mtl4_last);
     if (n->uid && n->state && n->state < 4) g_st[ST_LOST]++;
     n->uid = uid; n->aseq = 0; n->cb_uid = 0; n->commit_tick = 0; n->done_tick = 0; n->pend_since = 0; n->order_tick = 0; n->release_tick = 0; n->ngroup = 0; n->done_seen = 0;
-    n->kind = kind; n->state = 1; n->idx = 0; n->uncertain = 0; n->exempt = 0; n->label[0] = 0;
+    n->kind = kind; n->state = 1; n->idx = 0; n->uncertain = 0; n->exempt = 0; n->heap_used = 0; n->label[0] = 0;
     n->mtl4 = 0; n->mtl4_drawn = 0; n->mtl4_has_attachment = n->mtl4_render_options = 0;
     n->req_q = NULL; n->req_mark = 0; n->bar_cb = 0; n->bar_idx = 0;
     n->frame = 0; n->queue_seq = 0; n->chain_prev = 0; n->depth = 0;
@@ -2410,7 +2419,7 @@ static void trace_summary(FILE *f, fp_trace_counts totals, const fp_trace_summar
         "order_unique", "order_hits", "partial_unique", "partial_hits", "barriers",
         "objs", "obj_drops", "analysis_ns", "frames", "frame_enc", "frame_chain", "gpu_idle",
         "event_wait_lookup_misses", "event_wait_unknown_signals", "node_pool_exhausted", "abandoned_encoders",
-        "history_drops"
+        "history_drops", "indirect_encoders", "indirect_no_access", "indirect_accesses"
     };
     _Static_assert(sizeof stats / sizeof *stats == ST_COUNT, "trace summary must include all detector counters");
     trace_header_at(f, 'i', 0, timestamp, "fencepost", "fencepost summary", state->origin ?: timestamp);
@@ -2936,7 +2945,7 @@ static void frame_line(void)   /* lock held */
     }
     qsort(enc, m, sizeof *enc, cmp_long); qsort(ch, m, sizeof *ch, cmp_long); qsort(par, m, sizeof *par, cmp_dbl);
     fp_log("fencepost:   frames: %ld; median of the last %d: %ld encoders, longest ordered chain %ld (parallelism "
-           "%.2f); the GPU had run out of work at %.1f commits per frame\n", g_st[ST_FRAMES], m, enc[m / 2], ch[m / 2],
+           "%.2f); idle GPU (all earlier work done) at %.1f commits per frame\n", g_st[ST_FRAMES], m, enc[m / 2], ch[m / 2],
            par[m / 2], (double)idle / m);
 }
 
@@ -2958,6 +2967,16 @@ static void summary(int final)
            "%ld command buffers, %ld accesses\n", final ? "final" : "so far",
            g_st[ST_RACE_UNIQ], g_st[ST_RACE_HITS], g_st[ST_POSS_UNIQ], g_st[ST_POSS_HITS],
            g_st[ST_NODES], g_st[ST_CBS], g_st[ST_ACCESSES]);
+    if (g_st[ST_INDIRECT]) {
+        /* Resources reached through a residency set or useHeap are invisible: only declared
+         * accesses are checked, so "0 races" says little when most encoders work this way. */
+        long all = MAX(g_st[ST_NODES], g_st[ST_INDIRECT]);
+        fp_log("fencepost:   coverage: %ld of %ld encoders (%.0f%%) reached resources through a residency set or "
+               "useHeap, which fencepost cannot see into; they declared %.1f accesses each on average and %ld "
+               "declared none. Only declared accesses are checked.\n", g_st[ST_INDIRECT], all,
+               100.0 * g_st[ST_INDIRECT] / all, (double)g_st[ST_INDIRECT_ACC] / g_st[ST_INDIRECT],
+               g_st[ST_INDIRECT_EMPTY]);
+    }
     if (g_st[ST_BARRIERS])
         fp_log("fencepost:   %ld declared barriers: %ld encoder(s) not ordered after them (%ld hits), %ld ordered for "
                "%s only (%ld hits)\n", g_st[ST_BARRIERS], g_st[ST_ORDER_UNIQ], g_st[ST_ORDER_HITS],
@@ -2997,9 +3016,18 @@ static void summary(int final)
         fp_log("fencepost:   event waits with missing records: %ld\n", g_st[ST_EVENT_LOOKUP_MISSES]);
     if (g_st[ST_EVENT_UNKNOWN_SIGNALS])
         fp_log("fencepost:   event waits with unavailable signal history: %ld\n", g_st[ST_EVENT_UNKNOWN_SIGNALS]);
-    if (g_st[ST_HIST_DROPS])
-        fp_log("fencepost:   accesses dropped from full resource histories (later accesses not checked against them): %ld\n",
-               g_st[ST_HIST_DROPS]);
+    if (g_st[ST_HIST_DROPS]) {
+        fp_log("fencepost:   accesses dropped from full resource histories (later accesses not checked against them): "
+               "%ld; a larger FENCEPOST_HISTORY keeps more (now %d entries per resource), most from:\n",
+               g_st[ST_HIST_DROPS], g_entcap);
+        for (int i = 0; i < FP_DROP_TOP; i++)
+            for (int k = 0; k < FP_DROP_TOP; k++)   /* largest first */
+                if (g_drop_top[k].n > g_drop_top[i].n && k > i) {
+                    __typeof__(g_drop_top[0]) t = g_drop_top[i]; g_drop_top[i] = g_drop_top[k]; g_drop_top[k] = t;
+                }
+        for (int i = 0; i < FP_DROP_TOP && g_drop_top[i].n; i++)
+            fp_log("fencepost:     %ld from %s\n", g_drop_top[i].n, g_drop_top[i].name);
+    }
     if (g_trace) fflush(g_trace);
     pthread_mutex_unlock(&g_lock);
 }
@@ -3289,7 +3317,27 @@ static fp_acc alias_of(const fp_acc *a)
  * the newer entry is ordered after them too, and anything that is not is reported against the newer
  * one. The newer entry tried is the next one and the newest one, which catches chains. Only if that
  * leaves the list over 3/4 full does the oldest part go, counted as a blind spot. */
-static void hist_trim(fp_ent *list, int *n)
+static void drop_note(const fp_node *y, const fp_acc *a, long gone)
+{
+    int at = 0;
+    for (int i = 0; i < FP_DROP_TOP; i++) {
+        if (g_drop_top[i].key == a->store) { g_drop_top[i].n += gone; return; }
+        if (g_drop_top[i].n < g_drop_top[at].n) at = i;
+    }
+    char what[256];
+    if (a->alias) snprintf(what, sizeof what, "placement heap %p (aliasing checks)", a->store);
+    else {
+        describe_store(what, sizeof what, y, a);
+        char *range = strstr(what, ", bytes [");
+        if (!range) range = strstr(what, ", level");
+        if (range) *range = 0;
+    }
+    g_drop_top[at].key = a->store;
+    g_drop_top[at].n += gone;
+    strlcpy(g_drop_top[at].name, what, sizeof g_drop_top[at].name);
+}
+
+static void hist_trim(fp_ent *list, int *n, const fp_node *y, const fp_acc *a)
 {
     int j = 0, total = *n;
     const fp_ent last = list[total - 1];
@@ -3305,11 +3353,12 @@ static void hist_trim(fp_ent *list, int *n)
         }
         if (!drop) list[j++] = e;
     }
-    if (j > FP_ENTCAP * 3 / 4) {
-        int gone = j - FP_ENTCAP / 2;
+    if (j > g_entcap * 3 / 4) {
+        int gone = j - g_entcap / 2;
         memmove(list, list + gone, (size_t)(j - gone) * sizeof *list);
         j -= gone;
         g_st[ST_HIST_DROPS] += gone;
+        drop_note(y, a, gone);
     }
     *n = j;
 }
@@ -3329,7 +3378,7 @@ static void check_access(fp_node *y, const fp_acc *a)
     if (merged) return;
     fp_ent **list = writes ? &o->w : &o->r;
     int *n = writes ? &o->nw : &o->nr, *cap = writes ? &o->cw : &o->cr;
-    if (*n >= FP_ENTCAP) hist_trim(*list, n);
+    if (*n >= g_entcap) hist_trim(*list, n, y, a);
     fp_ent ne = { *a, y->uid, y->aseq };
     PUSH(*list, *n, *cap, ne);
 }
@@ -3834,7 +3883,12 @@ static void phase1(fp_cb *c, fp_node **suspended)
                 if (suspended) *suspended = NULL;
                 continue;
             }
-            if (c->mtl4 && !n->nacc && (c->mtl4_resident || q->mtl4_nresidency)) g_mtl4_residency_only++;
+            if (c->mtl4 && !n->nacc && (c->resident || q->nresidency)) g_mtl4_residency_only++;
+            if (c->resident || q->nresidency || n->heap_used) {
+                g_st[ST_INDIRECT]++;
+                g_st[ST_INDIRECT_ACC] += n->nacc;
+                if (!n->nacc) g_st[ST_INDIRECT_EMPTY]++;
+            }
             for (int k = 0; k < n->nfw; k++) {
                 int s = fence_slot(n->fw[k].f, 0);
                 n->fw[k].src = s >= 0 ? g_fence[s].uid : 0;
@@ -4902,6 +4956,7 @@ enum {
     H_4_DRAW_MESH_GROUPS, H_4_DRAW_MESH, H_4_DRAW_MESH_IND, H_4_DRAW_TILE,
     H_4_DISPATCH, H_4_DISPATCH_GROUPS, H_4_DISPATCH_IND, H_4_DISPATCH_GROUPS_IND,
     H_4_RES_ADD, H_4_RES_ADDS, H_4_RES_REMOVE, H_4_RES_REMOVES, H_4_RES_USE, H_4_RES_USES,
+    H_RES_ADD, H_RES_ADDS, H_RES_REMOVE, H_RES_REMOVES, H_RES_USE, H_RES_USES,
     H_4_CONSUMER_BARRIER, H_4_PRODUCER_BARRIER, H_4_INTRA_BARRIER, H_4_FENCE_UPDATE, H_4_FENCE_WAIT,
     H_4_SET_COMPUTE_PIPELINE, H_4_SET_RENDER_PIPELINE, H_4_NEW_COMPILER,
     H_P_CFN, H_P_CFN_R, H_P_CFN_A, H_P_CFN_AR, H_P_CDESC_R, H_P_CDESC_AR,
@@ -5161,7 +5216,7 @@ static fp_cb *cb_record_new(id cb, fp_queue *q, int mtl4, fp_trace_device *devic
 {
     uint64_t uid = ++g_cbuid;
     fp_cb *c = &g_cbs[uid % FP_CBPOOL];
-    c->uid = uid; c->cb = (void *)cb; c->q = q; c->state = 1; c->nenc = 0; c->nit = 0; c->mtl4 = mtl4; c->mtl4_resident = 0;
+    c->uid = uid; c->cb = (void *)cb; c->q = q; c->state = 1; c->nenc = 0; c->nit = 0; c->mtl4 = mtl4; c->resident = 0;
     c->enq = 0; c->commit_tick = 0; c->label[0] = 0;
     c->trace = g_trace_enabled ? trace_cb_new(cb, uid, q ? q->idx : -1, mtl4, device) : NULL;
     unsigned slot = g_opencb_end;
@@ -6728,25 +6783,29 @@ static void h_mtl4_dispatch_groups_ind(id self, SEL _cmd, uint64_t indirect, MTL
     LEAVE;
 }
 
-API_AVAILABLE(macos(26.0))
-static void mtl4_residency(id self, const id *sets, NSUInteger count, int add, int is_cb)
+/* Residency sets make resources usable without declaring them, so fencepost cannot see those
+ * accesses. Only whether one was in effect is kept, for the coverage line. mtl4: the receiver
+ * is a Metal 4 queue (command buffers are found by pointer either way). */
+static void residency(id self, const id *sets, NSUInteger count, int add, int is_cb, int mtl4)
 {
     for (NSUInteger at = 0; at < count; at++) {
         void *set = (void *)sets[at];
-        if (add && ![(id<MTLResidencySet>)sets[at] allocationCount]) continue;
+        if (!set) continue;
+        if (@available(macOS 15.0, *))
+            if (add && ![(id<MTLResidencySet>)sets[at] allocationCount]) continue;
         pthread_mutex_lock(&g_lock);
         if (is_cb) {
             fp_cb *c = cb_find_open((void *)self);
-            if (c && c->mtl4) c->mtl4_resident = 1;
+            if (c) c->resident = 1;
         } else {
-            fp_queue *q = queue_get_kind((void *)self, 1);
+            fp_queue *q = queue_get_kind((void *)self, mtl4);
             if (q) {
                 int i = 0;
-                while (i < q->mtl4_nresidency && q->mtl4_residency[i] != set) i++;
-                if (add && i == q->mtl4_nresidency)
-                    PUSH(q->mtl4_residency, q->mtl4_nresidency, q->mtl4_cresidency, set);
-                else if (!add && i < q->mtl4_nresidency)
-                    q->mtl4_residency[i] = q->mtl4_residency[--q->mtl4_nresidency];
+                while (i < q->nresidency && q->residency[i] != set) i++;
+                if (add && i == q->nresidency)
+                    PUSH(q->residency, q->nresidency, q->cresidency, set);
+                else if (!add && i < q->nresidency)
+                    q->residency[i] = q->residency[--q->nresidency];
             }
         }
         pthread_mutex_unlock(&g_lock);
@@ -6757,13 +6816,13 @@ static void mtl4_residency(id self, const id *sets, NSUInteger count, int add, i
     API_AVAILABLE(macos(26.0)) \
     static void fn(id self, SEL _cmd, id set) { \
         ENTER; ORIG(hook_id, void (*)(id, SEL, id))(self, _cmd, set); LEAVE; \
-        if (OUTER) mtl4_residency(self, &set, 1, add, cb); \
+        if (OUTER) residency(self, &set, 1, add, cb, 1); \
     }
 #define FP4_RES_ARRAY(fn, hook_id, add, cb) \
     API_AVAILABLE(macos(26.0)) \
     static void fn(id self, SEL _cmd, const id *sets, NSUInteger count) { \
         ENTER; ORIG(hook_id, void (*)(id, SEL, const id *, NSUInteger))(self, _cmd, sets, count); LEAVE; \
-        if (OUTER) mtl4_residency(self, sets, count, add, cb); \
+        if (OUTER) residency(self, sets, count, add, cb, 1); \
     }
 FP4_RES_SINGLE(h_mtl4_res_add, H_4_RES_ADD, 1, 0)
 FP4_RES_ARRAY(h_mtl4_res_adds, H_4_RES_ADDS, 1, 0)
@@ -6773,6 +6832,26 @@ FP4_RES_SINGLE(h_mtl4_res_use, H_4_RES_USE, 1, 1)
 FP4_RES_ARRAY(h_mtl4_res_uses, H_4_RES_USES, 1, 1)
 #undef FP4_RES_SINGLE
 #undef FP4_RES_ARRAY
+
+/* The same calls on Metal 3 queues and command buffers (macOS 15; hook() skips them before). */
+#define FP_RES_SINGLE(fn, hook_id, add, cb) \
+    static void fn(id self, SEL _cmd, id set) { \
+        ENTER; ORIG(hook_id, void (*)(id, SEL, id))(self, _cmd, set); LEAVE; \
+        if (OUTER) residency(self, &set, 1, add, cb, 0); \
+    }
+#define FP_RES_ARRAY(fn, hook_id, add, cb) \
+    static void fn(id self, SEL _cmd, const id *sets, NSUInteger count) { \
+        ENTER; ORIG(hook_id, void (*)(id, SEL, const id *, NSUInteger))(self, _cmd, sets, count); LEAVE; \
+        if (OUTER) residency(self, sets, count, add, cb, 0); \
+    }
+FP_RES_SINGLE(h_res_add, H_RES_ADD, 1, 0)
+FP_RES_ARRAY(h_res_adds, H_RES_ADDS, 1, 0)
+FP_RES_SINGLE(h_res_remove, H_RES_REMOVE, 0, 0)
+FP_RES_ARRAY(h_res_removes, H_RES_REMOVES, 0, 0)
+FP_RES_SINGLE(h_res_use, H_RES_USE, 1, 1)
+FP_RES_ARRAY(h_res_uses, H_RES_USES, 1, 1)
+#undef FP_RES_SINGLE
+#undef FP_RES_ARRAY
 
 static unsigned fp4_stage_mask(NSUInteger mask)
 {
@@ -6966,6 +7045,7 @@ static void h_cb_commit(id self, SEL _cmd)
             if (!g_inflight && g_tick) { frame_get(g_frame_cur)->idle++; g_st[ST_GPU_IDLE]++; }   /* the GPU ran dry */
             g_inflight++;
             c->commit_tick = ++g_tick;
+            if (c->q->nresidency) c->resident = 1;   /* the queue's sets as of the commit */
             if (!c->enq) c->enq = ++c->q->enq_assign;
             uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (g_ring) ring_poll_file();
@@ -7874,25 +7954,31 @@ static void h_r_uses_st(id self, SEL _cmd, const id *r, NSUInteger cnt, NSUInteg
     ENTER; ORIG(H_R_USES_ST, void (*)(id, SEL, const id *, NSUInteger, NSUInteger, NSUInteger))(self, _cmd, r, cnt, u, st); LEAVE;
     if (OUTER) for (NSUInteger i = 0; i < cnt; i++) use(self, r[i], u, st);
 }
+static void heap_use(id self, long count)
+{
+    __atomic_fetch_add(&g_st[ST_HEAP_USES], count, __ATOMIC_RELAXED);
+    fp_node *n = count ? cur_node(self) : NULL;
+    if (n) n->heap_used = 1;
+}
 static void h_heap(id self, SEL _cmd, id hp)
 {
     ENTER; ORIG(H_HEAP, void (*)(id, SEL, id))(self, _cmd, hp); LEAVE;
-    if (OUTER) __atomic_fetch_add(&g_st[ST_HEAP_USES], 1, __ATOMIC_RELAXED);
+    if (OUTER) heap_use(self, 1);
 }
 static void h_heaps(id self, SEL _cmd, const id *hp, NSUInteger cnt)
 {
     ENTER; ORIG(H_HEAPS, void (*)(id, SEL, const id *, NSUInteger))(self, _cmd, hp, cnt); LEAVE;
-    if (OUTER) __atomic_fetch_add(&g_st[ST_HEAP_USES], (long)cnt, __ATOMIC_RELAXED);
+    if (OUTER) heap_use(self, (long)cnt);
 }
 static void h_r_heap_st(id self, SEL _cmd, id hp, NSUInteger st)
 {
     ENTER; ORIG(H_R_HEAP_ST, void (*)(id, SEL, id, NSUInteger))(self, _cmd, hp, st); LEAVE;
-    if (OUTER) __atomic_fetch_add(&g_st[ST_HEAP_USES], 1, __ATOMIC_RELAXED);
+    if (OUTER) heap_use(self, 1);
 }
 static void h_r_heaps_st(id self, SEL _cmd, const id *hp, NSUInteger cnt, NSUInteger st)
 {
     ENTER; ORIG(H_R_HEAPS_ST, void (*)(id, SEL, const id *, NSUInteger, NSUInteger))(self, _cmd, hp, cnt, st); LEAVE;
-    if (OUTER) __atomic_fetch_add(&g_st[ST_HEAP_USES], (long)cnt, __ATOMIC_RELAXED);
+    if (OUTER) heap_use(self, (long)cnt);
 }
 
 /* render bindings: reads in the stage they are bound to */
@@ -8404,6 +8490,10 @@ static const hook_def queue_hooks[] = {
     HD(H_Q_CB, "commandBuffer", h_q_cb),
     HD(H_Q_CBU, "commandBufferWithUnretainedReferences", h_q_cbu),
     HD(H_Q_CBD, "commandBufferWithDescriptor:", h_q_cbd),
+    HD(H_RES_ADD, "addResidencySet:", h_res_add),
+    HD(H_RES_ADDS, "addResidencySets:count:", h_res_adds),
+    HD(H_RES_REMOVE, "removeResidencySet:", h_res_remove),
+    HD(H_RES_REMOVES, "removeResidencySets:count:", h_res_removes),
 };
 static const hook_def cb_hooks[] = {
     HD(H_CB_RENC, "renderCommandEncoderWithDescriptor:", h_cb_renc),
@@ -8420,6 +8510,8 @@ static const hook_def cb_hooks[] = {
     HD(H_CB_PRES, "presentDrawable:", h_cb_pres),
     HD(H_CB_PRES_T, "presentDrawable:atTime:", h_cb_pres_t),
     HD(H_CB_PRES_D, "presentDrawable:afterMinimumDuration:", h_cb_pres_d),
+    HD(H_RES_USE, "useResidencySet:", h_res_use),
+    HD(H_RES_USES, "useResidencySets:count:", h_res_uses),
 };
 static const hook_def event_hooks[] = {
     HD(H_EV_SET, "setSignaledValue:", h_ev_set),
@@ -8587,7 +8679,10 @@ static void hook_device(Class cls)
         }
     }
 }
-static void hook_queue(Class cls) { install(cls, 101, queue_hooks, N(queue_hooks)); }
+static void hook_queue(Class cls)
+{
+    install(cls, 101, queue_hooks, N(queue_hooks));
+}
 static void hook_cb(Class cls)
 {
     install_with_trace(cls, 102, cb_hooks, N(cb_hooks), cb_wait_hooks, N(cb_wait_hooks));
@@ -8760,6 +8855,29 @@ static unsigned trace_unsigned(const char *name, unsigned fallback)
     return *end || n > UINT_MAX ? fallback : (unsigned)n;
 }
 
+/* The hotkeys live in Fencepost Trigger.app, which writes the trigger files. Without it they do
+ * nothing and nothing else says so: check once at startup. proc_name() is cut to 16 bytes. */
+static void trigger_app_check(void)
+{
+    static int checked;
+    if (checked++) return;
+    int n = proc_listallpids(NULL, 0);
+    if (n <= 0) return;
+    pid_t *pids = calloc((size_t)n + 64, sizeof *pids);
+    if (!pids) return;
+    n = proc_listallpids(pids, (int)(((size_t)n + 64) * sizeof *pids));
+    int found = 0;
+    for (int i = 0; i < n && !found; i++) {
+        char name[64];
+        if (proc_name(pids[i], name, sizeof name) > 0 && !strncmp(name, "Fencepost Trigger", 15)) found = 1;
+    }
+    free(pids);
+    if (n > 0 && !found)
+        fp_log("fencepost: Fencepost Trigger.app is not running, so its hotkeys (default ctrl+opt+cmd+F timeline, "
+               "ctrl+opt+cmd+C capture) do nothing; open it before pressing them. fencepost-trigger, the trigger "
+               "files and fencepost_trigger() work without it.\n");
+}
+
 static void capture_init(const char *prefix)
 {
     @autoreleasepool {
@@ -8776,6 +8894,7 @@ static void capture_init(const char *prefix)
         if (*file) {
             g_capture_file = strdup(file);
             if (!stat(file, &st) && st.st_uid == geteuid()) g_capture_mtime = st.st_mtimespec;
+            trigger_app_check();
         }
         g_capture_frames = MAX(1u, trace_unsigned("FENCEPOST_CAPTURE_FRAMES", 1));
         g_capture_idle_secs = MAX(1u, trace_unsigned("FENCEPOST_CAPTURE_IDLE_SECS", 10));
@@ -8828,6 +8947,7 @@ static void ring_init_triggers(void)
     else if (*p) g_trigger_file = strdup(p);
     struct stat st;
     if (g_trigger_file && !stat(g_trigger_file, &st) && st.st_uid == geteuid()) g_file_mtime = st.st_mtimespec;
+    if (g_trigger_file) trigger_app_check();
 }
 
 static void trace_init(const char *path)
@@ -8902,6 +9022,7 @@ static void fp_init(void)
     if ((p = getenv("FENCEPOST_TRACE")) && *p) trace_init(p);
     if (g_trace_enabled) hook_drawable_wait();
     if ((p = getenv("FENCEPOST_MAX_REPORTS"))) g_max_reports = atol(p);
+    if ((p = getenv("FENCEPOST_HISTORY"))) g_entcap = MIN(MAX(atoi(p), 8), 1 << 16);
     if ((p = getenv("FENCEPOST_POSSIBLE"))) g_show_possible = atoi(p);
     if ((p = getenv("FENCEPOST_SUMMARY_SECS"))) g_summary_secs = atoi(p);
     if ((p = getenv("FENCEPOST_BIND_MAYWRITE"))) g_bind_maywrite = atoi(p);

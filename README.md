@@ -75,11 +75,12 @@ GPU nothing to overlap. For each Metal 3 frame, fencepost counts the encoders an
 fences and events. The running summary prints the medians. Metal 4 has [different chain limits](#limits).
 
 ```
-fencepost:   frames: 833; median of the last 833: 4 encoders, longest ordered chain 2 (parallelism 2.00); the GPU had run out of work at 1.3 commits per frame
+fencepost:   frames: 833; median of the last 833: 4 encoders, longest ordered chain 2 (parallelism 2.00); idle GPU (all earlier work done) at 1.3 commits per frame
 ```
 
-Parallelism 1.00 means every encoder waits for the one before it. "Run out of work" counts commits made when every
-earlier command buffer had already completed: the GPU sat idle, waiting for the CPU (or for vsync). `FENCEPOST_CHAIN=N`
+Parallelism 1.00 means every encoder waits for the one before it. "Idle GPU" counts commits made when every
+earlier command buffer had already completed: the GPU sat idle, waiting for the CPU (or for vsync). 1.3 per frame
+means that, on average, the CPU let the GPU run dry 1.3 times each frame; near 0 means the CPU kept it fed. `FENCEPOST_CHAIN=N`
 lists frame N's chain, with runs of the same pass folded (labels compared without `#<number>`):
 
 ```
@@ -288,6 +289,7 @@ resource contents, and `MTL4VisibilityOptions` correctness. Residency-set member
 accesses. The summary counts encoders with residency sets and no visible accesses, machine-learning encoders,
 and acceleration-structure builds. Frame chains follow queue event ordering. Stage barriers and fence waits
 can serialize work without extending the reported chain, so parallelism can read higher than the GPU achieved.
+The [coverage line](#reading-the-summary) counts every encoder that ran with a residency set.
 
 ## Catching a bad frame (FENCEPOST_RING)
 
@@ -334,7 +336,8 @@ Run `./build.sh`, then `open "out/Fencepost Trigger.app"`. Choose **Save timelin
 or press **Control–Option–Command–F**. Both target the frontmost app's process. If the helper itself is
 frontmost or there is no frontmost app, the request goes to all traced processes. The global hotkey takes
 that combination away from the game while the app runs. If macOS can't register it, the menu shows
-**Global hotkey unavailable**.
+**Global hotkey unavailable**. The hotkeys only work while the app runs: a traced process with a trigger or capture
+file logs a line at startup if the app isn't running.
 
 To change the hotkey or the trigger path, run these commands and restart the app. Use `ctrl`, `opt`, `cmd`
 and `shift` with a key from `f1`–`f19`, `a`–`z` or `0`–`9`.
@@ -397,6 +400,13 @@ Fencepost ignores requests while a capture is active and keeps the first request
 teardown for the next eligible frame. The cooldown and capture limit still apply. Open the logged
 `<prefix>-<pid>-f<frame>-<reason>.gputrace` in Xcode with **File → Open**.
 
+A `.gputrace` is for reading by hand: Xcode replays it to show resources, pipeline state and per-draw results,
+and nothing outside Xcode can read it, so it can't be scripted. It holds the contents of every resource
+the frame touched, so a game frame can take gigabytes (one large buffer can account for much of it,
+once per snapshot), and the game stalls while Metal writes it. The "largest:" lines in the log name the
+biggest resources. For scripted checks, dump the data yourself (from your runtime, or with
+`FENCEPOST_RING` timelines) and keep captures for questions only Xcode answers.
+
 On arm64 and Rosetta, automated checks cover cross-queue deferral, failed and discarded submissions,
 mixed Metal 3/4 frame starts, capture timeouts and the encoder labels in recorded frames. In a separate
 manual check, a fencepost-triggered mid-run Metal 4 capture of `mtl4frames` opened, replayed and profiled
@@ -430,7 +440,7 @@ in Xcode. Metal 4 game capture under Wine and simultaneous native ends on the sa
 
 The summary reports blind spots where it can identify them.
 - **Argument buffers and residency sets:** resources reached only through them are invisible. Declared barriers cover
-  the ordering, not the data.
+  the ordering, not the data. The summary's coverage line says how many encoders ran this way.
 - **`useHeap`:** the resources inside a heap are not seen.
 - **Aliasing:** resources placed in a placement heap are also checked as the heap bytes they occupy, on both APIs,
   so two resources placed over the same memory need the ordering one resource would (in D3D12, an aliasing
@@ -441,10 +451,10 @@ The summary reports blind spots where it can identify them.
 - **Read+write `useResource`:** a kernel may or may not write the resource. Conflicts that rest only on such a "may
   write" are reported as *possible*, not as races.
 - **Parallel render encoders** are outside Metal 3 race analysis.
-- **Resource history:** each resource keeps up to 512 reads and 512 writes for later checks. A full list first drops
-  finished entries and entries ordered before a newer access that covers them. If it is still over three quarters
-  full, the oldest entries go: later accesses are not checked against them, and the summary counts them
-  (`history_drops`).
+- **Resource history:** each resource keeps up to 512 reads and 512 writes for later checks (`FENCEPOST_HISTORY`).
+  A full list first drops finished entries and entries ordered before a newer access that covers them. If it is
+  still over three quarters full, the oldest entries go: later accesses are not checked against them, and the
+  summary counts them (`history_drops`) and names the resources that lost the most.
 - **Event signals** are taken to follow all earlier work on their queue.
 - **Event waits** are judged with the signals and CPU sets known when the wait is analysed. A signal committed
   later that would have released it first is not seen. A program that lowers an event's value is outside these
@@ -452,8 +462,38 @@ The summary reports blind spots where it can identify them.
 - **Retired work:** a command buffer that completed before the next commit is treated as ordered. A race whose window
   closed that way on this run is missed.
 - **Frame chains** follow fences and events only. Ordering Metal adds itself between encoders using tracked resources
-  is not counted, so parallelism can read higher than the GPU really gets. "Run out of work" is a lower bound:
+  is not counted, so parallelism can read higher than the GPU really gets. "Idle GPU" is a lower bound:
   completion handlers run a little after the GPU finishes.
+
+## Reading the summary
+
+Fencepost prints a summary every `FENCEPOST_SUMMARY_SECS` when the counts change, and at exit. Lines appear only
+when they have something to say.
+
+- **`final:` / `so far:`** races and possible races (distinct, then hits), encoders analysed, command buffers,
+  declared resource accesses.
+- **`coverage:`** encoders that reached resources through a residency set (on the command buffer or its queue) or
+  `useHeap`, and how many accesses they declared. Fencepost can't see inside residency sets or heaps, so only the
+  declared accesses are checked. When most encoders show up here with few accesses each (a bindless or
+  argument-buffer renderer), "0 races" means little about data races; `fencepost_barrier` still checks the
+  ordering.
+- **`declared barriers:`** `fencepost_barrier` checks: encoders not ordered after a barrier, and render encoders
+  ordered for the fragment stage only.
+- **`uses of tracked resources skipped`:** Metal orders those itself.
+- **`cost:`** time spent analysing at commit, and resources with live history. `TABLE FULL` means the resource
+  table overflowed and some accesses were not checked.
+- **`frames:`** encoders per frame, the longest ordered chain and parallelism (encoders ÷ chain), medians over
+  recent frames. "Idle GPU (all earlier work done) at N commits per frame": how often per frame a commit found
+  every earlier command buffer finished, so the GPU was waiting on the CPU. Near 0 is good; 1 per frame is
+  normal for vsync-bound programs.
+- **`blind spots:`** `useHeap` calls, parallel render encoders (not analysed), event waits that timed out or stayed
+  unresolved, checks past the 4096-encoder window and dropped nodes. Each makes a missed race possible.
+- **`accesses dropped from full resource histories`:** accesses removed from a full history (see
+  [Metal 3 limits](#metal-3-limits)), followed by the resources that lost the most. A program that orders
+  every encoder after the previous one can't race on them; a parallel one can. Raise `FENCEPOST_HISTORY` to keep
+  more.
+- **`Metal 4 ...`** lines: GPU commit errors, unknown bindings, pipelines without reflection, encoders with
+  residency sets and no visible accesses, acceleration-structure builds.
 
 ## Knobs (environment)
 
@@ -468,6 +508,7 @@ at exit or during a fatal hook error, fencepost writes the final summary or diag
 | `FENCEPOST_LOG` | stderr | append reports to this file; `%p` in the name becomes the process id |
 | `FENCEPOST_MAX_REPORTS` | 200 | detailed reports printed; the rest are counted |
 | `FENCEPOST_POSSIBLE` | 1 | 0 hides "possible" reports |
+| `FENCEPOST_HISTORY` | 512 | reads and writes kept per resource (8 to 65536); larger keeps more history for resources many unordered encoders touch, at the cost of scan time on those resources |
 | `FENCEPOST_SUMMARY_SECS` | 10 | print a running summary at most this often when the counts change; 0 = only at exit |
 | `FENCEPOST_CHAIN` | 0 | list the longest ordered chain of this frame (counted from 1) |
 | `FENCEPOST_BIND_MAYWRITE` | 0 | 1 counts unknown writes as possible in Metal 3 compute bindings and in Metal 4 argument tables bound with an access-unknown pipeline |
@@ -571,8 +612,8 @@ python3 -I tests/mtl4_overhead.py arm64 x86_64
 python3 -I tests/mtl4_overhead.py --trace-timing arm64 x86_64
 ```
 
-`tests/fptest.m` runs 65 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths
-and idle commits. Cases include
+`tests/fptest.m` runs 66 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths,
+idle commits and the coverage count. Cases include
 
 - a fence updated after the vertex stage while the write happens in the fragment stage;
 - a fence re-updated by an unrelated encoder before the wait;
@@ -582,6 +623,7 @@ and idle commits. Cases include
   the waiting command buffer is still held behind an uncommitted one on its queue;
 - an event signal more than 1,024 encoders after the producer;
 - a reader pushed out of a full resource history by 520 chained readers;
+- encoders that reach resources through a command buffer's or a queue's residency set, or `useHeap`;
 - buffers and textures placed over the same heap memory, with controls for placements apart and a fence;
 - waits released by the lowest satisfying value, whichever signal was committed first, by a CPU set made
   earlier, or by either of two signals of the same value;

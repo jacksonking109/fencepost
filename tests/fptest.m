@@ -21,7 +21,8 @@ static void (*fp_exempt)(id);
 static void (*fp_frame)(id);
 static long base[4];
 enum { S_RACE = 0, S_POSS = 1, S_ORDER = 15, S_PARTIAL = 17,   /* fencepost's counter indices */
-       S_FRAMES = 22, S_FRAME_ENC = 23, S_FRAME_CHAIN = 24, S_GPU_IDLE = 25 };
+       S_FRAMES = 22, S_FRAME_ENC = 23, S_FRAME_CHAIN = 24, S_GPU_IDLE = 25,
+       S_INDIRECT = 31, S_INDIRECT_EMPTY = 32, S_INDIRECT_ACC = 33 };
 static int fails, total;
 static id<MTLTexture> scratch;   /* tracked: a render target for passes that only read */
 
@@ -101,13 +102,13 @@ static void bfill(id<MTLCommandBuffer> cb, id<MTLBuffer> b, NSUInteger off, NSUI
 
 static void check4(const char *name, long want_races, long want_possible, long want_order, long want_partial)
 {
-    long s[32];
+    long s[40];
     const int idx[4] = { S_RACE, S_POSS, S_ORDER, S_PARTIAL };
     const long want[4] = { want_races, want_possible, want_order, want_partial };
     long got[4];
     int ok = 1;
     fp_flush();
-    fp_stats(s, 32);
+    fp_stats(s, 40);
     for (int i = 0; i < 4; i++) { got[i] = s[idx[i]] - base[i]; base[i] = s[idx[i]]; if (got[i] != want[i]) ok = 0; }
     total++;
     if (!ok) fails++;
@@ -120,9 +121,9 @@ static void check4(const char *name, long want_races, long want_possible, long w
 static void checkframe(const char *name, long want_frames, long want_enc, long want_chain)
 {
     static long frames0;
-    long s[32];
+    long s[40];
     fp_flush();
-    fp_stats(s, 32);
+    fp_stats(s, 40);
     long got = s[S_FRAMES] - frames0;
     frames0 = s[S_FRAMES];
     int ok = got == want_frames && s[S_FRAME_ENC] == want_enc && s[S_FRAME_CHAIN] == want_chain;
@@ -629,6 +630,37 @@ int main(void)
             long got = s1[S_GPU_IDLE] - s0[S_GPU_IDLE];
             total++; if (got != 1) fails++;
             fprintf(stderr, "%s %-58s idle %ld/1 (got/want)\n\n", got == 1 ? "[ok]  " : "[FAIL]", "commit after the GPU ran dry", got);
+        }
+        if (@available(macOS 15.0, *)) {   /* coverage: residency sets and useHeap hide accesses */
+            long s0[40], s1[40];
+            fp_flush(); fp_stats(s0, 40);
+            id<MTLBuffer> rb = buf();
+            MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+            id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rd error:nil];
+            [rd release];
+            [rs addAllocation:rb]; [rs commit];
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.size = 65536; hd.storageMode = MTLStorageModePrivate;
+            id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+            [hd release];
+            id<MTLCommandQueue> qr = q2;   /* fptest has used up fencepost's 32 queue slots by now */
+            a = [q1 commandBuffer]; [a useResidencySet:rs]; cuse(a, rb, RD, nil, nil); [a commit];
+            b = [q1 commandBuffer];
+            { id<MTLComputeCommandEncoder> e = [b computeCommandEncoder]; [e useHeap:heap]; [e endEncoding]; }
+            cuse(b, rb, RD, nil, nil); [b commit];
+            [qr addResidencySet:rs];
+            id<MTLCommandBuffer> c = [qr commandBuffer];
+            { id<MTLComputeCommandEncoder> e = [c computeCommandEncoder]; [e endEncoding]; }
+            [c commit];
+            [a waitUntilCompleted]; [b waitUntilCompleted]; [c waitUntilCompleted];
+            [qr removeResidencySet:rs];
+            fp_flush(); fp_stats(s1, 40);
+            long gi = s1[S_INDIRECT] - s0[S_INDIRECT], ge = s1[S_INDIRECT_EMPTY] - s0[S_INDIRECT_EMPTY];
+            long ga = s1[S_INDIRECT_ACC] - s0[S_INDIRECT_ACC];
+            int ok = gi == 3 && ge == 2 && ga == 1;
+            total++; if (!ok) fails++;
+            fprintf(stderr, "%s %-58s indirect %ld/3, none declared %ld/2, accesses %ld/1 (got/want)\n\n",
+                    ok ? "[ok]  " : "[FAIL]", "coverage: residency sets (buffer, queue) and useHeap", gi, ge, ga);
         }
         if (attachment_tests()) {
             fprintf(stderr, "fptest: attachment test setup or execution failed\n");
