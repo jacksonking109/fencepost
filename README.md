@@ -1,4 +1,4 @@
-# fencepost
+# <img src="docs/banner.png" alt="fencepost: a race detector for Metal GPU synchronisation">
 
 A race detector for Metal GPU synchronisation. Inject it into a Metal 3 or Metal 4 program to find encoders
 that touch the same memory without ordering between their accesses.
