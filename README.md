@@ -601,9 +601,9 @@ Prebuilt (universal: Apple Silicon and x86_64/Rosetta, macOS 13+) on the
 macOS then refuses to load the library ("library load disallowed by system policy"); clear the mark after extracting:
 
 ```
-tar -xzf fencepost-0.4.0-macos.tar.gz
-xattr -dr com.apple.quarantine fencepost-0.4.0-macos
-fencepost-0.4.0-macos/fencepost run your-metal-program
+tar -xzf fencepost-0.4.1-macos.tar.gz
+xattr -dr com.apple.quarantine fencepost-0.4.1-macos
+fencepost-0.4.1-macos/fencepost run your-metal-program
 ```
 
 The archive also holds the trigger tools: `fencepost-trigger` (command line) and `Fencepost Trigger.app` (menu-bar
@@ -621,7 +621,7 @@ below assume Apple silicon with Rosetta installed.
 ```sh
 git clone https://github.com/jacksonking109/fencepost && cd fencepost
 ./build.sh
-./build.sh release 0.4.0  # also build a stripped release archive
+./build.sh release 0.4.1  # also build a stripped release archive
 ```
 
 Run the detector, trace, ring, trigger and capture checks on each slice.
@@ -696,28 +696,30 @@ pipeline retries and simulated feedback errors. `mtl4frames --long` exercises fr
 
 ## Results so far
 
-**Metal 4 on arm64 and Rosetta (0.4.0).** All 61 race verdicts passed three times per slice.
-The detector caught the missing barrier, wrong-stage barrier and premature event signal.
+**Metal 4 on arm64 and Rosetta (0.4.1).** All 63 race verdicts passed three times per slice.
+The detector caught the missing barrier, wrong-stage barrier, premature event signal and missing aliasing barrier.
 The frame workload and the 10,000-draw benchmark produced zero race reports.
 
 ### Overhead
 
 Median CPU times from three runs per configuration. In the 0.3.0 release measurements, fencepost added
-69% per commit on arm64 and 62% under Rosetta. In the 0.3.1 runs, it added 38% and 35%, respectively, and in the
-0.4.0 runs below 34% and 29%. The 0.4.0 changes do not touch this path; the difference is run-to-run noise.
-The draw workload changes a buffer address and a texture binding on every draw. The commit workload encodes four
-draws per submission. Pipeline builds use a warm shader cache. The x86_64 slice runs under Rosetta.
+69% per commit on arm64 and 62% under Rosetta; in 0.3.1, 38% and 35%; in 0.4.0, 34% and 29%. The percentages
+move with the run-to-run spread of the without-fencepost baseline, which is about 7% under Rosetta. Run
+alternately, six times each under Rosetta, 0.4.1 cost the same per draw as 0.4.0 and about 3% more per commit
+(10.73 against 10.44 µs). The draw workload changes a buffer address and a texture binding on every draw. The
+commit workload encodes four draws per submission. Pipeline builds use a warm shader cache. The x86_64 slice runs
+under Rosetta.
 
 | Slice | CPU measure | Without fencepost | With fencepost | Overhead |
 |---|---|---:|---:|---:|
-| arm64 | µs/draw | 0.0856 | 0.1050 | +23% |
-| arm64 | µs/commit | 4.9583 | 6.6250 | +34% |
-| arm64 | ms/pipeline (MTL4Compiler) | 0.0187 | 0.0216 | +16% |
-| arm64 | ms/pipeline (device) | 0.0135 | 0.0153 | +13% |
-| x86_64 | µs/draw | 0.1468 | 0.1758 | +20% |
-| x86_64 | µs/commit | 8.1250 | 10.4580 | +29% |
-| x86_64 | ms/pipeline (MTL4Compiler) | 0.0394 | 0.0449 | +14% |
-| x86_64 | ms/pipeline (device) | 0.0318 | 0.0353 | +11% |
+| arm64 | µs/draw | 0.0876 | 0.1046 | +19% |
+| arm64 | µs/commit | 5.0417 | 6.7083 | +33% |
+| arm64 | ms/pipeline (MTL4Compiler) | 0.0189 | 0.0224 | +19% |
+| arm64 | ms/pipeline (device) | 0.0133 | 0.0153 | +15% |
+| x86_64 | µs/draw | 0.1380 | 0.1822 | +32% |
+| x86_64 | µs/commit | 8.0420 | 10.3330 | +28% |
+| x86_64 | ms/pipeline (MTL4Compiler) | 0.0390 | 0.0454 | +16% |
+| x86_64 | ms/pipeline (device) | 0.0316 | 0.0357 | +13% |
 
 ### Earlier Metal 3 results
 
