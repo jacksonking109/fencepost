@@ -39,12 +39,21 @@ clang $FLAGS -fobjc-arc -o out/fencepost-trigger-app tools/trigger/FencepostTrig
     -framework Cocoa -framework Carbon
 rm -rf "$app/Contents/MacOS/Fencepost Trigger.dSYM"
 mv -f out/fencepost-trigger-app "$app/Contents/MacOS/Fencepost Trigger"
+# The app icon is drawn in tools/trigger/AppIcon.svg. A failure here leaves the app without an icon
+# rather than failing the build.
+mkdir -p "$app/Contents/Resources"
+clang -fobjc-arc -o out/make_iconset tools/trigger/make_iconset.m -framework Cocoa
+rm -rf out/AppIcon.iconset
+if out/make_iconset tools/trigger/AppIcon.svg out/AppIcon.iconset &&
+    iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" out/AppIcon.iconset; then :
+else echo "warning: could not build the app icon" >&2; fi
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>Fencepost Trigger</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>io.github.jacksonking109.fencepost-trigger</string>
     <key>CFBundleName</key><string>Fencepost Trigger</string>
     <key>CFBundlePackageType</key><string>APPL</string>
