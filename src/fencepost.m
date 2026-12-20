@@ -490,10 +490,16 @@ static void cb_close(fp_cb *c)   /* g_lock held */
     while (g_opencb_end && !g_opencb[g_opencb_end - 1].cb) g_opencb_end--;
 }
 
+static long g_queue_full_logged, g_untracked_cbs;   /* command buffers on queues past FP_MAXQ */
 static fp_queue *queue_get_kind(void *q, int mtl4)   /* lock held */
 {
     for (int i = 0; i < g_nq; i++) if (g_q[i].q == q && g_q[i].mtl4 == mtl4) return &g_q[i];
-    if (g_nq == FP_MAXQ) return NULL;
+    if (g_nq == FP_MAXQ) {
+        if (!g_queue_full_logged++)
+            fp_log("fencepost: more than %d command queues: work on the others is not checked (counted in the summary)\n",
+                   FP_MAXQ);
+        return NULL;
+    }
     fp_queue *fq = &g_q[g_nq];
     memset(fq, 0, sizeof *fq);
     fq->q = q; fq->idx = g_nq++; fq->enq_next = 1; fq->mtl4 = mtl4;
@@ -3016,6 +3022,8 @@ static void summary(int final)
         fp_log("fencepost:   event waits with missing records: %ld\n", g_st[ST_EVENT_LOOKUP_MISSES]);
     if (g_st[ST_EVENT_UNKNOWN_SIGNALS])
         fp_log("fencepost:   event waits with unavailable signal history: %ld\n", g_st[ST_EVENT_UNKNOWN_SIGNALS]);
+    if (g_untracked_cbs)
+        fp_log("fencepost:   %ld command buffers on queues past the first %d were not checked\n", g_untracked_cbs, FP_MAXQ);
     if (g_st[ST_HIST_DROPS]) {
         fp_log("fencepost:   accesses dropped from full resource histories (later accesses not checked against them): "
                "%ld; a larger FENCEPOST_HISTORY keeps more (now %d entries per resource), most from:\n",
@@ -5238,6 +5246,7 @@ static void on_cb(id q, id cb)
     pthread_mutex_lock(&g_lock);
     fp_queue *fq = queue_get((void *)q);
     if (fq) cb_record_new(cb, fq, 0, device);
+    else g_untracked_cbs++;
     pthread_mutex_unlock(&g_lock);
     hook_cb(object_getClass(cb));
 }
@@ -7227,6 +7236,7 @@ static fp_mtl4_submission *mtl4_record_commit(id queue, const id *buffers, NSUIn
         return NULL;
     }
     fp_queue *q = queue_get_kind((void *)queue, 1);
+    if (!q) g_untracked_cbs += (long)count;
     if (q) {
         submission->queue = q;
         submission->signal_limit = q->nrecent;
