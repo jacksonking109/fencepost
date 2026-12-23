@@ -100,6 +100,17 @@ static void bfill(id<MTLCommandBuffer> cb, id<MTLBuffer> b, NSUInteger off, NSUI
     [e endEncoding];
 }
 
+/* The verdict is in: let the gated command buffers go. Metal times out a wait after about 5 seconds, and
+ * ignores a queue that has had too many errors. While g_hold is set, a new gate holds q1 and q2, so that no test
+ * passes only because its first command buffer had completed. */
+static int g_hold = 1;
+static void open_gates(void)
+{
+    for (id<MTLSharedEvent> g in gates) if (g.signaledValue < 1) g.signaledValue = 1;
+    [gates removeAllObjects];
+    if (g_hold) { [newcb(q1, 1) commit]; [newcb(q2, 1) commit]; }
+}
+
 static void check4(const char *name, long want_races, long want_possible, long want_order, long want_partial)
 {
     long s[40];
@@ -114,6 +125,7 @@ static void check4(const char *name, long want_races, long want_possible, long w
     if (!ok) fails++;
     fprintf(stderr, "%s %-58s races %ld/%ld, possible %ld/%ld, order %ld/%ld, partial %ld/%ld (got/want)\n\n",
             ok ? "[ok]  " : "[FAIL]", name, got[0], want[0], got[1], want[1], got[2], want[2], got[3], want[3]);
+    open_gates();
 }
 #define check(name, r, p) check4(name, r, p, 0, 0)
 
@@ -131,6 +143,7 @@ static void checkframe(const char *name, long want_frames, long want_enc, long w
     if (!ok) fails++;
     fprintf(stderr, "%s %-58s frames %ld/%ld, encoders %ld/%ld, chain %ld/%ld (got/want)\n\n", ok ? "[ok]  " : "[FAIL]",
             name, got, want_frames, s[S_FRAME_ENC], want_enc, s[S_FRAME_CHAIN], want_chain);
+    open_gates();
 }
 
 #define MAIN_VIS 0
@@ -189,7 +202,10 @@ static int attachment_tests(void)
         }
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return 1;
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "%s: status %lu, %s\n", cases[i].name, (unsigned long)cb.status, cb.error.description.UTF8String ?: "no error");
+            return 1;
+        }
         check(cases[i].name, cases[i].races, 0);
         if (resolveB != resolveA) [resolveB release];
         [resolveA release];
@@ -441,11 +457,11 @@ int main(void)
             b = newcb(qb, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, t, RD, nil, nil); [b commit];
             check("event signal 1,100 encoders after the producer", 0, 0);
 
-            /* R6: a reader analysed at commit and held (behind qa's gated buffer) is followed by 520
+            /* R6: a reader analysed at commit and held is followed by 520
              * chained readers and a write on qb. The full read list must keep the unordered reader. */
             id<MTLTexture> t2 = tex(1, 1);
             id<MTLFence> chain = [dev newFence];
-            a = newcb(qa, 0); cuse(a, t2, RD, nil, nil); [a commit];
+            a = newcb(qa, 1); cuse(a, t2, RD, nil, nil); [a commit];
             b = newcb(qb, 0);
             for (int i = 0; i < 520; i++) cuse(b, t2, RD, i ? chain : nil, chain);
             cuse(b, t2, MTLResourceUsageWrite, chain, nil); [b commit];
@@ -552,6 +568,24 @@ int main(void)
         rclear(a, t, f, FRAG, nil, 0); [a commit];
         check("fence resolved in enqueue order, not commit order", 0, 0);
 
+        {   /* the app learns of the completion before fencepost's own handler runs, and drops the fence */
+            id<MTLBuffer> done = buf();
+            g_hold = 0; open_gates();
+            dispatch_semaphore_t known = dispatch_semaphore_create(0);
+            a = newcb(q1, 0); bfill(a, done, 0, 64, nil, nil);
+            [a addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)cb; dispatch_semaphore_signal(known); usleep(50000); }];
+            [a commit]; dispatch_semaphore_wait(known, DISPATCH_TIME_FOREVER);
+            b = newcb(q1, 0); cuse(b, done, RD, nil, nil); [b commit];
+            check("completion the app's handler already reported needs no fence", 0, 0);
+            done = buf();
+            a = newcb(q1, 0); bfill(a, done, 0, 64, nil, nil);
+            [a addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)cb; usleep(50000); }];
+            [a commit]; while (a.status < MTLCommandBufferStatusCompleted) usleep(100);
+            b = newcb(q1, 0); cuse(b, done, RD, nil, nil); [b commit];
+            g_hold = 1;
+            check("completion seen in the command buffer's status needs no fence", 0, 0);
+        }
+
         /* declared barriers (fencepost_barrier); each on its own queue, the reads hit a
          * tracked texture so only the ordering is judged */
         id<MTLFence> f0;
@@ -619,8 +653,12 @@ int main(void)
           a = newcb(qa, 0); cuse(a, scratch, RD, f1, nil); fp_frame(a); [a commit]; }
         checkframe("frame: a fence wait across frames is not part of the chain", 2, 1, 1);
 
-        for (id<MTLSharedEvent> g in gates) g.signaledValue = 1;
+        g_hold = 0; open_gates();
         for (id<MTLCommandBuffer> c in cbs) [c waitUntilCompleted];
+        for (id<MTLCommandBuffer> c in cbs)
+            if (c.status != MTLCommandBufferStatusCompleted)
+                fprintf(stderr, "command buffer %lu of %lu: %s\n", (unsigned long)[cbs indexOfObject:c], (unsigned long)cbs.count,
+                        c.error.description.UTF8String ?: "no error");
         {   /* everything has completed: the next commit finds the GPU out of work */
             long s0[32], s1[32];
             usleep(300000);   /* completion handlers run a little after waitUntilCompleted returns */

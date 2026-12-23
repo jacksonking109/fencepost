@@ -4022,6 +4022,41 @@ static void cb_mark_done(uint64_t uid, int completed)
         }
 }
 
+/* Metal 3 command buffers whose completed handler has not reached fencepost yet. Not retained: Metal keeps a
+ * committed one alive until its handlers have run, and fencepost's handler takes it off this list. */
+static struct { uint64_t uid; id<MTLCommandBuffer> cb; } *g_flying;
+static int g_nflying, g_cflying;
+
+static void flying_add(uint64_t uid, id<MTLCommandBuffer> cb)
+{
+    if (g_nflying == g_cflying) {
+        int room = g_cflying ? 2 * g_cflying : 64;
+        void *grown = realloc(g_flying, (size_t)room * sizeof *g_flying);
+        if (!grown) return;
+        g_flying = grown; g_cflying = room;
+    }
+    g_flying[g_nflying].uid = uid;
+    g_flying[g_nflying++].cb = cb;
+}
+
+static void flying_remove(uint64_t uid)
+{
+    for (int i = 0; i < g_nflying; i++)
+        if (g_flying[i].uid == uid) { g_flying[i] = g_flying[--g_nflying]; return; }
+}
+
+/* Before a new tick: the app may already know that work has completed, from waitUntilCompleted, the status or a
+ * handler of its own, while fencepost's handler, added last, has yet to run. What it does next needs no fence. */
+static void flying_poll(void)
+{
+    for (int i = 0; i < g_nflying; i++) {
+        MTLCommandBufferStatus status = g_flying[i].cb.status;
+        if (status < MTLCommandBufferStatusCompleted) continue;
+        cb_mark_done(g_flying[i].uid, status == MTLCommandBufferStatusCompleted);
+        g_flying[i--] = g_flying[--g_nflying];
+    }
+}
+
 static void cb_done(uint64_t uid, fp_trace_cb *trace, id<MTLCommandBuffer> b, uint64_t capture_generation)
 {
     MTLCommandBufferStatus status = MTLCommandBufferStatusNotEnqueued;
@@ -4051,6 +4086,7 @@ static void cb_done(uint64_t uid, fp_trace_cb *trace, id<MTLCommandBuffer> b, ui
     }
     pthread_mutex_lock(&g_lock);
     g_inflight--;
+    flying_remove(uid);
     if (status == MTLCommandBufferStatusNotEnqueued) status = b.status;
     cb_mark_done(uid, status == MTLCommandBufferStatusCompleted);
     if (g_npend) process_pending(0);   /* waits deferred until a releasing signal ran */
@@ -7053,7 +7089,9 @@ static void h_cb_commit(id self, SEL _cmd)
             c->state = 2;
             if (!g_inflight && g_tick) { frame_get(g_frame_cur)->idle++; g_st[ST_GPU_IDLE]++; }   /* the GPU ran dry */
             g_inflight++;
+            flying_poll();
             c->commit_tick = ++g_tick;
+            flying_add(uid, (id<MTLCommandBuffer>)self);
             if (c->q->nresidency) c->resident = 1;   /* the queue's sets as of the commit */
             if (!c->enq) c->enq = ++c->q->enq_assign;
             uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -7078,6 +7116,11 @@ static void h_cb_commit(id self, SEL _cmd)
         ORIG(H_CB_COMMIT, void (*)(id, SEL))(self, _cmd);
         returned = 1;
     } @finally {
+        if (!returned && uid) {   /* the commit threw: its handler may never run */
+            pthread_mutex_lock(&g_lock);
+            flying_remove(uid);
+            pthread_mutex_unlock(&g_lock);
+        }
         if (!returned) capture_feedback_missing(capture_generation);
         if (capture_commit) capture_after_commit();
         LEAVE;
@@ -7242,6 +7285,7 @@ static fp_mtl4_submission *mtl4_record_commit(id queue, const id *buffers, NSUIn
         submission->signal_limit = q->nrecent;
         submission->frame = g_frame_cur;
         if (!g_inflight && g_tick) { frame_get(g_frame_cur)->idle++; g_st[ST_GPU_IDLE]++; }
+        flying_poll();
         uint64_t tick = ++g_tick;
         int nenc = 0;
         fp_node *suspended = NULL;
@@ -7653,6 +7697,7 @@ static void mtl4_record_event(id queue, fp_item item)
     pthread_mutex_lock(&g_lock);
     fp_queue *q = queue_get_kind((void *)queue, 1);
     if (q && item.type == 1) {
+        flying_poll();
         fp_node *n = phase_signal(q, 0, ++g_tick, &item);
         if (!n) {
             pthread_mutex_unlock(&g_lock);
@@ -7744,7 +7789,7 @@ static void h_ev_set(id self, SEL _cmd, uint64_t v)
          * handler runs after this point is not. Always, not only while nodes are pending: a waiter can
          * be committed but held behind an uncommitted command buffer on its queue. */
         pthread_mutex_lock(&g_lock);
-        if (v > owner->history.cpu_max) ++g_tick;
+        if (v > owner->history.cpu_max) { flying_poll(); ++g_tick; }
         tick = g_tick;
         pthread_mutex_unlock(&g_lock);
     }
