@@ -4045,8 +4045,8 @@ static void flying_remove(uint64_t uid)
         if (g_flying[i].uid == uid) { g_flying[i] = g_flying[--g_nflying]; return; }
 }
 
-/* Before a new tick: the app may already know that work has completed, from waitUntilCompleted, the status or a
- * handler of its own, while fencepost's handler, added last, has yet to run. What it does next needs no fence. */
+/* Before a new tick: the app may already know that work has completed, from the status or a handler of its own,
+ * while fencepost's handler, added last, has yet to run. What it does next needs no fence. */
 static void flying_poll(void)
 {
     for (int i = 0; i < g_nflying; i++) {

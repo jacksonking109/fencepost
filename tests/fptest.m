@@ -467,7 +467,7 @@ int main(void)
             cuse(b, t2, MTLResourceUsageWrite, chain, nil); [b commit];
             check("a held reader pushed out of a full resource history by 520 chained readers", 1, 0);
 
-            /* Placement heaps: resources placed over the same memory alias. qa and qb are still held. */
+            /* Placement heaps: resources placed over the same memory alias. */
             MTLResourceOptions popt = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
             MTLSizeAndAlign bsa = [dev heapBufferSizeAndAlignWithLength:4096 options:popt];
             MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -492,7 +492,7 @@ int main(void)
                 id<MTLTexture> tb = [heap newTextureWithDescriptor:td offset:0];
                 if (!heap || !pa || !pb || !ta || !tb) { fprintf(stderr, "fptest: placement heap setup failed\n"); exit(1); }
                 id<MTLFence> f = [dev newFence];
-                a = newcb(qa, 0);
+                a = newcb(qa, 1);
                 if (k == 0 || k == 1) bfill(a, pa, 0, 4096, nil, nil);
                 if (k == 2) { bfill(a, pa, 0, 4096, nil, f); bfill(a, pb, 0, 4096, f, nil); }
                 if (k == 3) cuse(a, ta, MTLResourceUsageWrite, nil, nil);
