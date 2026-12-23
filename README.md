@@ -507,6 +507,9 @@ The summary reports blind spots where it can identify them.
   rules. A wait still held back when the process exits is never analysed; the exit summary counts them.
 - **Retired work:** a command buffer that completed before the next commit is treated as ordered. A race whose window
   closed that way on this run is missed.
+- **Completion read from an event:** fencepost does not see an app read a shared event's `signaledValue`. An app that
+  drops a fence because of that value, while the command buffer that signalled it is still running, can get a false
+  race report.
 - **Frame chains** follow fences and events only. Ordering Metal adds itself between encoders using tracked resources
   is not counted, so parallelism can read higher than the GPU really gets. "Idle GPU" is a lower bound:
   completion handlers run a little after the GPU finishes.
@@ -601,9 +604,9 @@ Prebuilt (universal: Apple Silicon and x86_64/Rosetta, macOS 13+) on the
 macOS then refuses to load the library ("library load disallowed by system policy"); clear the mark after extracting:
 
 ```
-tar -xzf fencepost-0.4.1-macos.tar.gz
-xattr -dr com.apple.quarantine fencepost-0.4.1-macos
-fencepost-0.4.1-macos/fencepost run your-metal-program
+tar -xzf fencepost-0.4.2-macos.tar.gz
+xattr -dr com.apple.quarantine fencepost-0.4.2-macos
+fencepost-0.4.2-macos/fencepost run your-metal-program
 ```
 
 The archive also holds the trigger tools: `fencepost-trigger` (command line) and `Fencepost Trigger.app` (menu-bar
@@ -621,7 +624,7 @@ below assume Apple silicon with Rosetta installed.
 ```sh
 git clone https://github.com/jacksonking109/fencepost && cd fencepost
 ./build.sh
-./build.sh release 0.4.1  # also build a stripped release archive
+./build.sh release 0.4.2  # also build a stripped release archive
 ```
 
 Run the detector, trace, ring, trigger and capture checks on each slice.
@@ -658,7 +661,7 @@ python3 -I tests/mtl4_overhead.py arm64 x86_64
 python3 -I tests/mtl4_overhead.py --trace-timing arm64 x86_64
 ```
 
-`tests/fptest.m` runs 66 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths,
+`tests/fptest.m` runs 68 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths,
 idle commits and the coverage count. Cases include
 
 - a fence updated after the vertex stage while the write happens in the fragment stage;
@@ -676,6 +679,7 @@ idle commits and the coverage count. Cases include
 - a waiter's completion, or a CPU `waitUntilSignaledValue`, passed back to the work before the signal, with
   controls where the CPU set the value or two queues signalled it;
 - a fence that must be resolved in enqueue order, not commit order;
+- completion the app learns from its own handler or the command buffer's status, after which it needs no fence;
 - mip levels written and read through views;
 - a fence wait that crosses a frame boundary, which must not lengthen the new frame's chain.
 
