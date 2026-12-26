@@ -95,6 +95,8 @@ def main():
     resource = check(arch, "resource", env, NSZombieEnabled="YES").stderr
     assert re.search(r'RACE write-after-write on buffer "released safety buffer" 16 bytes .*bytes \[4, 12\)', resource), resource
     assert "1 encoders released without endEncoding" in check(arch, "abandoned", env).stderr
+    released = check(arch, "event-set", env).stderr   # a CPU set must be recorded before its waiter can complete
+    assert released.count("fencepost: RACE read-after-write") == 1 and "final: 1 race(s)" in released, released
     with tempfile.TemporaryDirectory() as directory:
         stream = Path(directory) / "stream.json"
         result = check(arch, "stream", env, FENCEPOST_TRACE=stream)

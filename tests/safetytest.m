@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static int stream_trace(void)
 {
@@ -29,12 +30,71 @@ static int stream_trace(void)
     return buffers || endpoints;
 }
 
+/* The CPU releases a waiter, and the waiter completes before the thread that set the event runs again. Its completion
+ * must not be credited to the GPU signal of the same value, whose producer is still held: the later read races. */
+static id<MTLCommandBuffer> g_waiter;
+static int g_event_sets;
+static int event_set_hook(const char *phase)
+{
+    if (strcmp(phase, "event-set") || !g_waiter) return 0;
+    g_event_sets++;
+    [g_waiter waitUntilCompleted];
+    usleep(50000);   /* let the completed handlers run */
+    return 0;
+}
+
+static id<MTLCommandBuffer> event_set_encode(id<MTLCommandQueue> queue, id<MTLSharedEvent> wait, id<MTLBuffer> buffer,
+                                             id<MTLBuffer> output)   /* a read if there is an output */
+{
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (wait) [cb encodeWaitForEvent:wait value:1];
+    id<MTLBlitCommandEncoder> encoder = [cb blitCommandEncoder];
+    if (output) [encoder copyFromBuffer:buffer sourceOffset:0 toBuffer:output destinationOffset:0 size:16];
+    else [encoder fillBuffer:buffer range:NSMakeRange(0, 16) value:0];
+    [encoder endEncoding];
+    return cb;
+}
+
+static int event_set(void)
+{
+    void (*set_hook)(int (*)(const char *)) = dlsym(RTLD_DEFAULT, "fencepost_test_capture_hook");
+    void (*flush)(void) = dlsym(RTLD_DEFAULT, "fencepost_flush");
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLCommandQueue> producer = [device newCommandQueue], waiter = [device newCommandQueue], reader = [device newCommandQueue];
+    id<MTLSharedEvent> gate = [device newSharedEvent], event = [device newSharedEvent];
+    id<MTLBuffer> buffers[5];
+    for (int i = 0; i < 5; i++)
+        buffers[i] = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    if (!set_hook || !flush || !producer || !waiter || !reader || !gate || !event || !buffers[4]) return 2;
+    set_hook(event_set_hook);
+
+    id<MTLCommandBuffer> write = event_set_encode(producer, gate, buffers[0], nil);
+    [write encodeSignalEvent:event value:1];
+    [write commit];
+    flush();
+    id<MTLCommandBuffer> wait = event_set_encode(waiter, event, buffers[1], buffers[2]);
+    [wait commit];
+    flush();   /* the wait is now bound to the producer's signal */
+    g_waiter = wait;
+    event.signaledValue = 1;
+    g_waiter = nil;
+    id<MTLCommandBuffer> read = event_set_encode(reader, nil, buffers[0], buffers[3]);
+    [read commit];
+    flush();
+    int held = write.status != MTLCommandBufferStatusCompleted;
+    gate.signaledValue = 1;
+    [write waitUntilCompleted];
+    [read waitUntilCompleted];
+    return g_event_sets != 1 || !held || wait.status != MTLCommandBufferStatusCompleted;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
         if (argc != 2) return 2;
         const char *mode = argv[1];
         if (!strcmp(mode, "stream")) return stream_trace();
+        if (!strcmp(mode, "event-set")) return event_set();
         if (!strcmp(mode, "log")) {
             void (*probe)(void) = dlsym(RTLD_DEFAULT, "fencepost_test_safety_log");
             if (!probe) return 2;

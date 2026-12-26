@@ -7782,28 +7782,31 @@ static void h_ev_set(id self, SEL _cmd, uint64_t v)
 {
     ENTER;
     FPEventOwner *owner = OUTER ? objc_getAssociatedObject(self, &g_event_owner_key) : nil;
-    uint64_t tick = 0;
+    int rose = 0;
     if (owner) {
         /* A new tick, taken before the set as commit does: work that completed before the set has
          * done_tick < tick, so it is ordered before the waits the set releases; work whose completion
          * handler runs after this point is not. Always, not only while nodes are pending: a waiter can
-         * be committed but held behind an uncommitted command buffer on its queue. */
+         * be committed but held behind an uncommitted command buffer on its queue.
+         * Recorded before the set too: a waiter can complete before this thread runs again, and its
+         * completion must not be credited to a GPU signal of the same value (released_by()). */
         pthread_mutex_lock(&g_lock);
-        if (v > owner->history.cpu_max) { flying_poll(); ++g_tick; }
-        tick = g_tick;
+        fp_ev *ev = &owner->history;
+        if (v > ev->cpu_max) {
+            flying_poll();
+            ev->cpu_max = v;
+            ev->cs[ev->ncs % 8].val = v; ev->cs[ev->ncs % 8].tick = ++g_tick;   /* ready() gives the waits this releases this tick */
+            ev->ncs++;
+            rose = 1;
+        }
         pthread_mutex_unlock(&g_lock);
     }
     ORIG(H_EV_SET, void (*)(id, SEL, uint64_t))(self, _cmd, v);
+    (void)CAPTURE_TEST("event-set");
     LEAVE;
-    if (!owner) return;
+    if (!rose) return;
     pthread_mutex_lock(&g_lock);
-    if (v > owner->history.cpu_max) {
-        fp_ev *ev = &owner->history;
-        ev->cpu_max = v;
-        ev->cs[ev->ncs % 8].val = v; ev->cs[ev->ncs % 8].tick = tick;   /* ready() gives the waits this releases this tick */
-        ev->ncs++;
-        process_pending(0);
-    }
+    process_pending(0);
     pthread_mutex_unlock(&g_lock);
 }
 
