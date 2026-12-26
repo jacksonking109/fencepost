@@ -90,7 +90,8 @@ static int event_set(void)
 
 /* One thread enqueues a command buffer and stalls before Metal's own call; another commits a second one on the same
  * queue, which Metal starts at once, unordered with a held write. When the first is committed, after the write has
- * finished, the second must not be taken for one that had to wait for it: it raced. */
+ * finished, the second must not be taken for one that had to wait for it: it raced. Its copy has run by then, but an
+ * event keeps it from completing: Metal still calls it Committed, so its status does not show that it started. */
 static dispatch_semaphore_t g_parked, g_resume;
 static int enqueue_hook(const char *phase)
 {
@@ -105,10 +106,10 @@ static int enqueue_order(void)
     void (*set_hook)(int (*)(const char *)) = dlsym(RTLD_DEFAULT, "fencepost_test_capture_hook");
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue], producer = [device newCommandQueue];
-    id<MTLSharedEvent> gate = [device newSharedEvent];
+    id<MTLSharedEvent> gate = [device newSharedEvent], copied = [device newSharedEvent], end = [device newSharedEvent];
     MTLResourceOptions options = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
     id<MTLBuffer> data = [device newBufferWithLength:16 options:options], output = [device newBufferWithLength:16 options:options];
-    if (!set_hook || !queue || !producer || !gate || !data || !output) return 2;
+    if (!set_hook || !queue || !producer || !gate || !copied || !end || !data || !output) return 2;
     g_parked = dispatch_semaphore_create(0);
     g_resume = dispatch_semaphore_create(0);
     set_hook(enqueue_hook);
@@ -123,15 +124,19 @@ static int enqueue_order(void)
     id<MTLCommandBuffer> write = event_set_encode(producer, gate, data, nil);
     [write commit];
     id<MTLCommandBuffer> read = event_set_encode(queue, nil, data, output);
+    [read encodeSignalEvent:copied value:1];
+    [read encodeWaitForEvent:end value:1];
     [read commit];
-    [read waitUntilCompleted];
-    int raced = write.status != MTLCommandBufferStatusCompleted;
+    for (int i = 0; i < 3000 && copied.signaledValue < 1; i++) usleep(1000);
+    int raced = copied.signaledValue == 1 && write.status != MTLCommandBufferStatusCompleted;
     gate.signaledValue = 1;
     [write waitUntilCompleted];
     dispatch_semaphore_signal(g_resume);
     if (dispatch_semaphore_wait(enqueued, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) return 2;
     [first commit];
+    end.signaledValue = 1;
     [first waitUntilCompleted];
+    [read waitUntilCompleted];
     return !raced || read.status != MTLCommandBufferStatusCompleted;
 }
 

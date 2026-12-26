@@ -185,6 +185,7 @@ typedef struct fp_node {
 typedef struct { uint8_t type; uint64_t uid; void *ev; uint64_t val; } fp_item;   /* 0 encoder, 1 signal, 2 wait, 3 barrier, 4 frame end */
 typedef struct {
     uint64_t uid, enq, commit_tick;
+    uint64_t enq_end;   /* the queue's last enqueue number once Metal had taken this one's enqueue; 0 before */
     void *cb;
     struct fp_queue *q;
     int state, nenc, mtl4, resident;
@@ -3945,14 +3946,13 @@ static void phase1(fp_cb *c, fp_node **suspended)
     c->state = 3;
 }
 
-static int flying_started(uint64_t uid);
 static void queue_submit(fp_queue *q, fp_cb *c)   /* in enqueue order */
 {
     PUSH(q->held, q->nheld, q->cheld, c->uid);
     /* A command buffer held behind c cannot have started before c's commit, whenever it was committed itself: it
      * takes c's tick, so work that completed before then is ordered before it. Not once the queue is forced on past
-     * a command buffer that never came: nothing says when that let the rest go. Nor if Metal has started it, c's
-     * commit still to come: enqueue and commit ran on two threads, and Metal took them in the other order. */
+     * a command buffer that never came: nothing says when that let the rest go. Nor if it was numbered
+     * before c's enqueue had returned: the two ran on two threads, and Metal may have taken it first. */
     int forced = 0;
     for (;;) {
         int best = -1;
@@ -3966,7 +3966,7 @@ static void queue_submit(fp_queue *q, fp_cb *c)   /* in enqueue order */
         fp_cb *h = cb_get(q->held[best]);
         q->held[best] = q->held[--q->nheld];
         if (h->enq != q->enq_next) forced = 1;
-        if (h != c && !forced && !flying_started(h->uid)) h->commit_tick = MAX(h->commit_tick, c->commit_tick);
+        if (h != c && !forced && c->enq_end && c->enq_end < h->enq) h->commit_tick = MAX(h->commit_tick, c->commit_tick);
         q->enq_next = h->enq + 1;
         phase1(h, NULL);
     }
@@ -4059,13 +4059,6 @@ static void flying_remove(uint64_t uid)
 {
     for (int i = 0; i < g_nflying; i++)
         if (g_flying[i].uid == uid) { g_flying[i] = g_flying[--g_nflying]; return; }
-}
-
-static int flying_started(uint64_t uid)   /* lock held; or completed, and so off the list */
-{
-    for (int i = 0; i < g_nflying; i++)
-        if (g_flying[i].uid == uid) return g_flying[i].cb.status >= MTLCommandBufferStatusScheduled;
-    return 1;
 }
 
 /* Before a new tick: the app may already know that work has completed, from the status or a handler of its own,
@@ -5284,7 +5277,7 @@ static fp_cb *cb_record_new(id cb, fp_queue *q, int mtl4, fp_trace_device *devic
     uint64_t uid = ++g_cbuid;
     fp_cb *c = &g_cbs[uid % FP_CBPOOL];
     c->uid = uid; c->cb = (void *)cb; c->q = q; c->state = 1; c->nenc = 0; c->nit = 0; c->mtl4 = mtl4; c->resident = 0;
-    c->enq = 0; c->commit_tick = 0; c->label[0] = 0;
+    c->enq = c->enq_end = 0; c->commit_tick = 0; c->label[0] = 0;
     c->trace = g_trace_enabled ? trace_cb_new(cb, uid, q ? q->idx : -1, mtl4, device) : NULL;
     unsigned slot = g_opencb_end;
     for (unsigned i = 0; i < g_opencb_end; i++) {
@@ -7014,6 +7007,12 @@ static void h_cb_enq(id self, SEL _cmd)
     }
     (void)CAPTURE_TEST("before-enqueue");
     ORIG(H_CB_ENQ, void (*)(id, SEL))(self, _cmd);
+    if (OUTER) {
+        pthread_mutex_lock(&g_lock);
+        fp_cb *c = cb_find_open((void *)self);
+        if (c && !c->enq_end) c->enq_end = c->q->enq_assign;
+        pthread_mutex_unlock(&g_lock);
+    }
     LEAVE;
 }
 
