@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#include <stdatomic.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
 #include <stdio.h>
@@ -93,9 +94,10 @@ static int event_set(void)
  * finished, the second must not be taken for one that had to wait for it: it raced. Its copy has run by then, but an
  * event keeps it from completing: Metal still calls it Committed, so its status does not show that it started. */
 static dispatch_semaphore_t g_parked, g_resume;
-static int enqueue_hook(const char *phase)
+static atomic_int g_enqueues;
+static int enqueue_hook(const char *phase)   /* parks the first enqueue only */
 {
-    if (strcmp(phase, "before-enqueue")) return 0;
+    if (strcmp(phase, "before-enqueue") || atomic_fetch_add(&g_enqueues, 1)) return 0;
     dispatch_semaphore_signal(g_parked);
     dispatch_semaphore_wait(g_resume, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
     return 0;
@@ -140,6 +142,45 @@ static int enqueue_order(void)
     return !raced || read.status != MTLCommandBufferStatusCompleted;
 }
 
+/* As above, but the second one commits behind a third, enqueued while the first is stalled. Metal holds it for the
+ * third's commit, which comes after the write has finished: no race, though the first is committed last. */
+static int enqueue_chain(void)
+{
+    void (*set_hook)(int (*)(const char *)) = dlsym(RTLD_DEFAULT, "fencepost_test_capture_hook");
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLCommandQueue> queue = [device newCommandQueue], producer = [device newCommandQueue];
+    id<MTLSharedEvent> gate = [device newSharedEvent];
+    MTLResourceOptions options = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
+    id<MTLBuffer> data = [device newBufferWithLength:16 options:options], output = [device newBufferWithLength:16 options:options];
+    if (!set_hook || !queue || !producer || !gate || !data || !output) return 2;
+    g_parked = dispatch_semaphore_create(0);
+    g_resume = dispatch_semaphore_create(0);
+    set_hook(enqueue_hook);
+
+    id<MTLCommandBuffer> first = [queue commandBuffer], third = [queue commandBuffer];
+    dispatch_semaphore_t enqueued = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [first enqueue];
+        dispatch_semaphore_signal(enqueued);
+    });
+    if (dispatch_semaphore_wait(g_parked, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC))) return 2;
+    id<MTLCommandBuffer> write = event_set_encode(producer, gate, data, nil);
+    [write commit];
+    [third enqueue];
+    id<MTLCommandBuffer> read = event_set_encode(queue, nil, data, output);
+    [read commit];
+    gate.signaledValue = 1;
+    [write waitUntilCompleted];
+    int held = read.status == MTLCommandBufferStatusCommitted;
+    [third commit];
+    dispatch_semaphore_signal(g_resume);
+    if (dispatch_semaphore_wait(enqueued, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) return 2;
+    [first commit];
+    [first waitUntilCompleted];
+    [read waitUntilCompleted];
+    return !held || read.status != MTLCommandBufferStatusCompleted;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -148,6 +189,7 @@ int main(int argc, char **argv)
         if (!strcmp(mode, "stream")) return stream_trace();
         if (!strcmp(mode, "event-set")) return event_set();
         if (!strcmp(mode, "enqueue-order")) return enqueue_order();
+        if (!strcmp(mode, "enqueue-chain")) return enqueue_chain();
         if (!strcmp(mode, "log")) {
             void (*probe)(void) = dlsym(RTLD_DEFAULT, "fencepost_test_safety_log");
             if (!probe) return 2;

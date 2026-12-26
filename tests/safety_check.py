@@ -99,6 +99,8 @@ def main():
     assert released.count("fencepost: RACE read-after-write") == 1 and "final: 1 race(s)" in released, released
     enqueued = check(arch, "enqueue-order", env).stderr   # Metal took a commit before an enqueue numbered earlier
     assert enqueued.count("fencepost: RACE read-after-write") == 1 and "final: 1 race(s)" in enqueued, enqueued
+    chained = check(arch, "enqueue-chain", env).stderr   # held behind another one, whose enqueue had returned
+    assert "fencepost: RACE" not in chained and "final: 0 race(s)" in chained, chained
     with tempfile.TemporaryDirectory() as directory:
         stream = Path(directory) / "stream.json"
         result = check(arch, "stream", env, FENCEPOST_TRACE=stream)
