@@ -431,6 +431,12 @@ all queues. Starting Xcode capture while one awaits submission can crash the app
 request until a later frame start and logs a refusal after three blocked frame starts. Successful
 submission or deallocation clears an ended buffer.
 
+**Limit:** if Metal never frees a command buffer that was ended and then dropped without being submitted, fencepost
+cannot tell that it is gone, and refuses every later capture in that process. We have seen this with
+`MTL_CAPTURE_ENABLED=1` on an M6 with macOS 27.3.1, also without fencepost, and not on an M3 Pro with macOS 26.6.2.
+We don't know whether the hardware or the macOS version makes the difference. An app that submits every command
+buffer it ends is not affected.
+
 A Metal 4 end that races a capture start waits up to three seconds. On timeout, fencepost lets the
 end proceed, logs the timeout and disables further capture in that process. A narrow crash window remains
 if the starting thread stalls for more than three seconds between its final check and the call into Metal.

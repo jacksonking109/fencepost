@@ -181,6 +181,16 @@ def run_case(directory, arch, mode, *, enabled=True, min_free=0, frames=1, idle_
         assert log.count("fencepost: Metal 4 commit failed; capture gate held until pending buffers drain") == 1, log
 
 
+def discarded_buffer_freed(arch):
+    """Whether Metal, with its capture layer on and no fencepost, frees a Metal 4 command buffer that was ended and
+    dropped without being submitted. An M3 Pro on macOS 26.6 does, an M6 on macOS 27.3 does not."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("FENCEPOST_", "DYLD_"))}
+    output = subprocess.run(["arch", "-" + arch, ROOT / "out/capturetest", "mtl4-discard-probe"], check=True, timeout=15,
+                            env=dict(env, MTL_CAPTURE_ENABLED="1"), stdout=subprocess.PIPE, text=True).stdout
+    assert output in ("discarded buffer freed\n", "discarded buffer kept\n"), output
+    return output == "discarded buffer freed\n"
+
+
 def run_cases(directory, arch, cases, repeats):
     for run in range(repeats):
         for index, (mode, label, options) in enumerate(cases):
@@ -267,11 +277,16 @@ def main():
                 metal4.mkdir()
                 api = {"reason": "api-request"}
                 gate = dict(api, hooks=True)
+                blocked = "fencepost: capture refused: Metal 4 command buffers still awaiting submission after 3 frame starts"
+                discard = ("mtl4-discard", "Metal 4 starts after an ended buffer is discarded", api)
+                if not discarded_buffer_freed(args.arch):
+                    discard = ("mtl4-discard-kept", "Metal keeps a discarded buffer here: capture refused, app unharmed",
+                               {"message": blocked})
                 cases = [
                     ("mtl4-api", "Metal 4 next-frame encoder labels", api),
                     ("mtl4-drawable", "Metal 4 file trigger after signalDrawable:", {"reason": "file-request"}),
                     ("mtl4-defer", "Metal 4 defers across an ended buffer on another thread and queue", api),
-                    ("mtl4-discard", "Metal 4 starts after an ended buffer is discarded", api),
+                    discard,
                     ("mtl4-end-race", "end registers while a capture start approaches the gate", gate),
                     ("mtl4-reentrant-end", "same-thread Metal 4 end interrupts start before entering Metal", dict(gate,
                         message="fencepost: capture refused: Metal 4 end reentered capture start")),
@@ -286,7 +301,7 @@ def main():
                         "hooks": True, "message": "fencepost: Metal 4 capture disabled for this process: "
                         "could not allocate Metal 4 capture submission tracking"}),
                     ("mtl4-blocked", "Metal 4 gives up after three blocked frame starts", {
-                        "message": "fencepost: capture refused: Metal 4 command buffers still awaiting submission after 3 frame starts"}),
+                        "message": blocked}),
                     ("mtl4-mixed", "mixed process starts at Metal 4 begin", api),
                     ("mtl4-mixed-metal3", "mixed process starts at Metal 3 allocation", api),
                     ("mtl4-feedback-fallback", "missing Metal 4 feedback stops at the frame boundary", dict(gate,

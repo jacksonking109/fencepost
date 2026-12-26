@@ -1,6 +1,7 @@
 /* Safe, serial blits with optional explicit frame boundaries. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -263,8 +264,10 @@ static int run_mtl4(const char *mode, id<MTLDevice> device, void (*frame)(id), v
         gate.mode == GATE_FAILED || gate.mode == GATE_ALLOC_FAILED)
         return run_gate(device, frame, capture);
     if (!strcmp(mode, "mtl4-mixed-metal3")) return run_mixed_metal3(device, frame, capture);
-    BOOL discard = !strcmp(mode, "mtl4-discard");
-    BOOL defer = !strcmp(mode, "mtl4-defer") || discard, blocked = !strcmp(mode, "mtl4-blocked");
+    // discard_kept: Metal never frees the discarded buffer, so the capture stays blocked.
+    BOOL discard_kept = !strcmp(mode, "mtl4-discard-kept"), discard = !strcmp(mode, "mtl4-discard") || discard_kept;
+    BOOL defer = !strcmp(mode, "mtl4-defer") || (discard && !discard_kept);
+    BOOL blocked = !strcmp(mode, "mtl4-blocked") || discard_kept;
     BOOL mixed = !strcmp(mode, "mtl4-mixed"), quota = !strcmp(mode, "mtl4-quota");
     BOOL cooldown = !strcmp(mode, "mtl4-cooldown"), space = !strcmp(mode, "mtl4-space");
     BOOL multi = !strcmp(mode, "mtl4-multi"), idle = !strcmp(mode, "mtl4-idle");
@@ -312,11 +315,15 @@ static int run_mtl4(const char *mode, id<MTLDevice> device, void (*frame)(id), v
     if (!mtl4_encode(main, 1, frame) || !mtl4_submit(main)) return 1;
     capture("API Request");
     if (defer || blocked) {
+        if (discard_kept) {
+            dispatch_semaphore_signal(release_held);
+            if (dispatch_group_wait(worker, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) || !held_ok) return 2;
+        }
         // The first begin after a frame boundary must see the worker's held buffer.
         for (NSUInteger frame_no = 2; frame_no <= (blocked ? 4 : 2); frame_no++) {
             if (!mtl4_encode(main, frame_no, defer ? NULL : frame) || manager.isCapturing || !mtl4_submit(main)) return 3;
         }
-        dispatch_semaphore_signal(release_held);
+        if (!discard_kept) dispatch_semaphore_signal(release_held);
         if (dispatch_group_wait(worker, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) || !held_ok) return 2;
         dispatch_release(worker);
         dispatch_release(release_held);
@@ -355,6 +362,30 @@ static int run_mtl4(const char *mode, id<MTLDevice> device, void (*frame)(id), v
     return 0;
 }
 
+/* Run without fencepost: does Metal free a command buffer that was ended and then dropped, never submitted? */
+static int g_freed;
+@interface CaptureTestToken : NSObject
+@end
+@implementation CaptureTestToken
+- (void)dealloc { g_freed = 1; [super dealloc]; }
+@end
+
+API_AVAILABLE(macos(26.0))
+static int run_discard_probe(id<MTLDevice> device)
+{
+    static char key;
+    @autoreleasepool {
+        struct mtl4_fixture held = {0};
+        if (!mtl4_setup(device, &held) || !mtl4_encode(held, 99, NULL)) return 2;
+        CaptureTestToken *token = [[CaptureTestToken alloc] init];
+        objc_setAssociatedObject(held.cb, &key, token, OBJC_ASSOCIATION_RETAIN);
+        [token release];
+    }
+    for (int i = 0; i < 50 && !g_freed; i++) usleep(10000);
+    puts(g_freed ? "discarded buffer freed" : "discarded buffer kept");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -383,6 +414,10 @@ int main(int argc, char **argv)
         void (*frame)(id) = dlsym(RTLD_DEFAULT, "fencepost_frame");
         void (*capture)(const char *) = dlsym(RTLD_DEFAULT, "fencepost_capture");
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device && !strcmp(mode, "mtl4-discard-probe")) {
+            if (@available(macOS 26.0, *)) return run_discard_probe(device);
+            return 2;
+        }
         if (!device || !frame || !capture) return 2;
         if (cpuWaitTimeout) {
             id<MTLSharedEvent> event = [[device newSharedEvent] autorelease];
