@@ -97,6 +97,8 @@ def main():
     assert "1 encoders released without endEncoding" in check(arch, "abandoned", env).stderr
     released = check(arch, "event-set", env).stderr   # a CPU set must be recorded before its waiter can complete
     assert released.count("fencepost: RACE read-after-write") == 1 and "final: 1 race(s)" in released, released
+    enqueued = check(arch, "enqueue-order", env).stderr   # Metal took a commit before an enqueue numbered earlier
+    assert enqueued.count("fencepost: RACE read-after-write") == 1 and "final: 1 race(s)" in enqueued, enqueued
     with tempfile.TemporaryDirectory() as directory:
         stream = Path(directory) / "stream.json"
         result = check(arch, "stream", env, FENCEPOST_TRACE=stream)

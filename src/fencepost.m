@@ -3944,12 +3944,14 @@ static void phase1(fp_cb *c, fp_node **suspended)
     c->state = 3;
 }
 
+static int flying_started(uint64_t uid);
 static void queue_submit(fp_queue *q, fp_cb *c)   /* in enqueue order */
 {
     PUSH(q->held, q->nheld, q->cheld, c->uid);
     /* A command buffer held behind c cannot have started before c's commit, whenever it was committed itself: it
      * takes c's tick, so work that completed before then is ordered before it. Not once the queue is forced on past
-     * a command buffer that never came: nothing says when that let the rest go. */
+     * a command buffer that never came: nothing says when that let the rest go. Nor if Metal has started it, c's
+     * commit still to come: enqueue and commit ran on two threads, and Metal took them in the other order. */
     int forced = 0;
     for (;;) {
         int best = -1;
@@ -3963,7 +3965,7 @@ static void queue_submit(fp_queue *q, fp_cb *c)   /* in enqueue order */
         fp_cb *h = cb_get(q->held[best]);
         q->held[best] = q->held[--q->nheld];
         if (h->enq != q->enq_next) forced = 1;
-        if (!forced) h->commit_tick = MAX(h->commit_tick, c->commit_tick);
+        if (h != c && !forced && !flying_started(h->uid)) h->commit_tick = MAX(h->commit_tick, c->commit_tick);
         q->enq_next = h->enq + 1;
         phase1(h, NULL);
     }
@@ -4055,6 +4057,13 @@ static void flying_remove(uint64_t uid)
 {
     for (int i = 0; i < g_nflying; i++)
         if (g_flying[i].uid == uid) { g_flying[i] = g_flying[--g_nflying]; return; }
+}
+
+static int flying_started(uint64_t uid)   /* lock held; or completed, and so off the list */
+{
+    for (int i = 0; i < g_nflying; i++)
+        if (g_flying[i].uid == uid) return g_flying[i].cb.status >= MTLCommandBufferStatusScheduled;
+    return 1;
 }
 
 /* Before a new tick: the app may already know that work has completed, from the status or a handler of its own,
@@ -7001,6 +7010,7 @@ static void h_cb_enq(id self, SEL _cmd)
         if (c && !c->enq) c->enq = ++c->q->enq_assign;
         pthread_mutex_unlock(&g_lock);
     }
+    (void)CAPTURE_TEST("before-enqueue");
     ORIG(H_CB_ENQ, void (*)(id, SEL))(self, _cmd);
     LEAVE;
 }
