@@ -3658,6 +3658,15 @@ static uint64_t cpu_set_tick(const fp_ev *ev, uint64_t v, uint64_t *val)
     return 0;
 }
 
+/* Whether a CPU set, by tick, may have been what first took ev to v, with a GPU signal of value low as the other way
+ * there. Values only rise, so a set to more than low came after that signal. */
+static int cpu_reached(const fp_ev *ev, uint64_t v, uint64_t low, uint64_t tick)
+{
+    if (ev->cpu_max < v) return 0;
+    uint64_t set, t = cpu_set_tick(ev, v, &set);
+    return !t || (t <= tick && set <= low);
+}
+
 /* force 1 clears waits with no candidate, leaving pending signal dependencies
  * for another analysis pass. Force 2 is the final fallback. */
 static int ready(fp_node *n, int force)
@@ -3966,7 +3975,7 @@ static void queue_submit(fp_queue *q, fp_cb *c)   /* in enqueue order */
  * committed after this completion is ordered after them. Edge groups and CPU releases name no
  * single source, and Metal 4 nodes keep their own completion checkpoints. */
 /* Was this event wait of y released by src, as of y's completion? src must be the lowest-valued signal
- * committed before then (alone at that value), and no CPU set may have reached the value before then. */
+ * committed before then (alone at that value), and no CPU set may have reached the value before it. */
 static int released_by(const fp_node *y, uint64_t src)
 {
     for (int i = 0; i < y->nbw; i++) {
@@ -3974,15 +3983,12 @@ static int released_by(const fp_node *y, uint64_t src)
         fp_evwait w = y->bw[i].w;
         fp_ev *ev = ev_get(w.ev);
         if (!ev) return 0;
-        if (ev->cpu_max >= w.val) {
-            uint64_t v, t = cpu_set_tick(ev, w.val, &v);
-            if (!t || t <= y->done_tick) return 0;   /* a set at the completion's tick may have released it */
-        }
         fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
         int gone, nc = event_candidates(ev, y->req_q, w, cand, val, &gone), at_low = 0;
         if (gone) return 0;
         uint64_t low = UINT64_MAX;
         for (int a = 0; a < nc; a++) if (cand[a]->commit_tick <= y->done_tick) low = MIN(low, val[a]);
+        if (cpu_reached(ev, w.val, low, y->done_tick)) return 0;   /* also a set at the completion's tick */
         for (int a = 0; a < nc; a++)
             if (cand[a]->commit_tick <= y->done_tick && val[a] == low) {
                 if (cand[a]->uid != src) return 0;
@@ -7373,7 +7379,7 @@ static void mtl4_retire_waits(fp_queue *q, uint64_t limit)
     while (retired < q->mtl4_nwaits && q->mtl4_waits[retired].ticket <= limit) {
         fp_evwait wait = q->mtl4_waits[retired++];
         fp_ev *event = ev_get(wait.ev);
-        if (!event || event->cpu_max >= wait.val) continue;
+        if (!event) continue;
         /* The releaser is the lowest-valued candidate (an event's value only rises), as in ready().
          * Credit it only when it is unique; a tie or a lost record credits nothing (audit M1). */
         fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
@@ -7381,6 +7387,7 @@ static void mtl4_retire_waits(fp_queue *q, uint64_t limit)
         if (gone || !nc) continue;
         uint64_t low = UINT64_MAX;
         for (int a = 0; a < nc; a++) low = MIN(low, val[a]);
+        if (cpu_reached(event, wait.val, low, UINT64_MAX)) continue;
         fp_node *signal = NULL;
         for (int a = 0; a < nc; a++)
             if (val[a] == low) { tie |= signal != NULL; signal = cand[a]; }
@@ -7818,17 +7825,17 @@ static void h_ev_set(id self, SEL _cmd, uint64_t v)
 
 /* The CPU saw an event reach value (waitUntilSignaledValue returned YES). Values only rise, so the
  * signal that got there is the lowest-valued one at or above it. If that is a single GPU signal, and
- * no CPU set reached the value, it has completed: mark it done now and pass that back to the work
+ * no CPU set may have got there first, it has completed: mark it done now and pass that back to the work
  * before it. Work committed after the wait is then ordered after it. */
 static void cpu_saw_value(fp_ev *ev, uint64_t value)   /* lock held */
 {
-    if (ev->cpu_max >= value) return;
     fp_evwait w = { .val = value };
     fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
     int gone, nc = event_candidates(ev, NULL, w, cand, val, &gone);
     if (gone || !nc) return;
     uint64_t low = UINT64_MAX;
     for (int a = 0; a < nc; a++) low = MIN(low, val[a]);
+    if (cpu_reached(ev, value, low, UINT64_MAX)) return;
     fp_node *sig = NULL;
     for (int a = 0; a < nc; a++)
         if (val[a] == low) {

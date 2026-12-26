@@ -491,6 +491,65 @@ static int run_mixed_held(id<MTLDevice> device, NSString *mode)
     return atomic_load(&errors) || reader.status != MTLCommandBufferStatusCompleted ? fail("GPU execution error") : 0;
 }
 
+/* A writer signals 1 and its completion feedback is held back. The CPU then sets the event to 2, or (-same) to 1. A
+ * waiter for 1 completes, then another queue reads. Set to 2, only the signal can have released the waiter, so the
+ * write has finished; set to 1, the CPU may have. */
+API_AVAILABLE(macos(26.0))
+static int run_event_set(id<MTLDevice> device, BOOL same)
+{
+    dispatch_queue_t feedback[] = {dispatch_queue_create("held feedback", NULL), dispatch_queue_create("feedback", NULL)};
+    id<MTL4CommandQueue> queues[3];   /* writer, waiter, reader */
+    MTL4CommandQueueDescriptor *desc = [MTL4CommandQueueDescriptor new];
+    (void)CFBridgingRetain(desc);   /* its dealloc over-releases feedbackQueue (macOS 26.6): keep it */
+    __attribute__((objc_precise_lifetime)) id<MTLSharedEvent> event = [device newSharedEvent];
+    __attribute__((objc_precise_lifetime)) id<MTLResidencySet> residency =
+        [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:NULL];
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> data =
+        [device newBufferWithLength:64 options:MTLResourceStorageModePrivate];
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> other =
+        [device newBufferWithLength:128 options:MTLResourceStorageModePrivate];
+    if (!event || !residency || !data || !other) return fail("event set setup failed");
+    [residency addAllocation:data];
+    [residency addAllocation:other];
+    [residency commit];
+    dispatch_semaphore_t release = dispatch_semaphore_create(0), held = dispatch_semaphore_create(0);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block atomic_int errors = 0;
+    __block BOOL timely = NO;
+    dispatch_async(feedback[0], ^{ timely = wait_cpu(release); });
+    NSMutableArray *allocators = [NSMutableArray new];
+    for (int i = 0; i < 3; i++) {
+        desc.feedbackQueue = feedback[i > 0];
+        queues[i] = [device newMTL4CommandQueueWithDescriptor:desc error:NULL];
+        id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+        id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+        if (!queues[i] || !allocator || !cb) return fail("event set command setup failed");
+        [allocators addObject:allocator];
+        [queues[i] addResidencySet:residency];
+        [cb beginCommandBufferWithAllocator:allocator];
+        id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (i < 2) [enc fillBuffer:i ? other : data range:NSMakeRange(0, 64) value:1];
+        else [enc copyFromBuffer:data sourceOffset:0 toBuffer:other destinationOffset:64 size:64];
+        [enc endEncoding];
+        [cb endCommandBuffer];
+        if (i == 1) [queues[i] waitForEvent:event value:1];
+        submit(queues[i], cb, i ? done : held, &errors);
+        if (!i) {
+            [queues[i] signalEvent:event value:1];
+            for (int spin = 0; spin < 5000 && event.signaledValue < 1; spin++) usleep(1000);
+            if (event.signaledValue < 1) return fail("event was not signaled");
+            event.signaledValue = same ? 1 : 2;
+            continue;
+        }
+        if (!wait_cpu(done)) return fail("event set feedback timeout");
+        dispatch_sync(feedback[1], ^{});   /* every feedback handler of this commit has run */
+    }
+    dispatch_semaphore_signal(release);
+    if (!wait_cpu(held)) return fail("held feedback timeout");
+    if (!timely) return fail("feedback was not held to the end");
+    return atomic_load(&errors) ? fail("GPU feedback error") : 0;
+}
+
 API_AVAILABLE(macos(26.0))
 static int run_event_churn(id<MTLDevice> device)
 {
@@ -876,6 +935,7 @@ static int run(id<MTLDevice> device, NSString *mode)
     if ([mode hasPrefix:@"load-"]) return run_attachments(device, mode);
     if ([mode hasPrefix:@"store-"]) return run_attachment_stores(device, mode);
     if ([mode hasPrefix:@"stitched"]) return run_stitched(device, mode);
+    if ([mode hasPrefix:@"event-set"]) return run_event_set(device, [mode hasSuffix:@"-same"]);
     if ([mode hasPrefix:@"mixed-held"]) return run_mixed_held(device, mode);
     if ([mode hasPrefix:@"mixed-"]) return run_mixed_event(device, mode);
     if ([mode isEqualToString:@"event-churn"]) return run_event_churn(device);
@@ -1041,7 +1101,7 @@ int main(int argc, const char **argv)
                         @"store-depth-discard", @"store-depth", @"store-resolve-separate", @"store-resolve-same",
                         @"stitched", @"stitched-load", @"stitched-writer",
                         @"mixed-3to4", @"mixed-3to4-early", @"mixed-4to3", @"mixed-4to3-early",
-                        @"mixed-held", @"mixed-held-early",
+                        @"mixed-held", @"mixed-held-early", @"event-set", @"event-set-same",
                         @"event-churn", @"alias-placed", @"alias-barrier",
                         @"consumer-buffer", @"consumer-buffers", @"consumer-commits",
                         @"consumer-intervening", @"chain-empty", @"chain-before-blit", @"chain-blit", @"chain-fence",

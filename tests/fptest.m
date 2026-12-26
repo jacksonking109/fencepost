@@ -461,6 +461,29 @@ int main(void)
                 mid.signaledValue = 1;
                 [p waitUntilCompleted];
             }
+
+            /* The CPU sets a higher value once the signal has run. Values only rise, so the signal still got to 1
+             * first: a waiter for 1 that completes, or a CPU wait for 1, shows that the work before it is done. */
+            for (int k = 0; k < 2; k++) {
+                t = tex(1, 1); ev = [dev newSharedEvent];
+                id<MTLSharedEvent> mid = [dev newSharedEvent];
+                [gates addObject:mid];
+                id<MTLCommandBuffer> p = newcb(qb, 0); rclear(p, t, nil, 0, nil, 0);
+                [p encodeSignalEvent:ev value:1]; [p encodeWaitForEvent:mid value:1]; [p commit];
+                for (int i = 0; i < 5000 && ev.signaledValue < 1; i++) usleep(1000);
+                ev.signaledValue = 2;
+                if (k) [ev waitUntilSignaledValue:1 timeoutMS:5000];
+                else {
+                    b = newcb(qa, 0); [b encodeWaitForEvent:ev value:1]; cuse(b, tex(1, 1), RD, nil, nil); [b commit];
+                    [b waitUntilCompleted];
+                    usleep(50000);   /* let the completed handlers run */
+                }
+                b = newcb(qc, 0); cuse(b, t, RD, nil, nil); [b commit];
+                check(k ? "the CPU saw the value, then set higher: its signal came first"
+                        : "a waiter completed after a higher CPU set: its signal came first", 0, 0);
+                mid.signaledValue = 1;
+                [p waitUntilCompleted];
+            }
         }
 
         /* The signal is 1,100 encoders after the producer, more than a declared barrier looks

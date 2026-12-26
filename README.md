@@ -667,7 +667,7 @@ python3 -I tests/mtl4_overhead.py arm64 x86_64
 python3 -I tests/mtl4_overhead.py --trace-timing arm64 x86_64
 ```
 
-`tests/fptest.m` runs 70 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths,
+`tests/fptest.m` runs 72 checks in one Metal 3 program, covering race and barrier verdicts, frame chain lengths,
 idle commits and the coverage count. Cases include
 
 - a fence updated after the vertex stage while the write happens in the fragment stage;
@@ -685,7 +685,8 @@ idle commits and the coverage count. Cases include
 - waits released by the lowest satisfying value, whichever signal was committed first, by a CPU set made
   earlier, or by either of two signals of the same value;
 - a waiter's completion, or a CPU `waitUntilSignaledValue`, passed back to the work before the signal, with
-  controls where the CPU set the value or two queues signalled it;
+  controls where the CPU set the value or two queues signalled it, and a CPU set to a higher value, which changes
+  nothing;
 - a fence that must be resolved in enqueue order, not commit order;
 - completion the app learns from its own handler or the command buffer's status, after which it needs no fence;
 - mip levels written and read through views;
