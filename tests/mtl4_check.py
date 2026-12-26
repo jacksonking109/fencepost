@@ -41,7 +41,13 @@ def check_trace(path, frames, *, dump=False):
     assert all(c["dur"] > 0 and c["name"].startswith("MTL4 commit") for c in commits.values())
     assert all("MTL4" in tracks[c["tid"]] for c in commits.values())
     assert Counter(e["cat"] for e in encoders) == {"compute": len(frames), "render": len(frames) * 2}
-    assert all(e["args"]["estimated"] and e["name"].startswith("MTL4 ") for e in encoders)
+    assert all(e["name"].startswith("MTL4 ") for e in encoders)
+    assert all(e["args"].get("estimated") for e in encoders if e["cat"] == "compute")
+    # These passes only clear. An M3 Pro on macOS 26.6 never writes the timestamp after their fragment stage, so they
+    # are estimated; an M6 on macOS 27.3 writes both. trace_check.py keeps measured spans inside their commit.
+    timed = {e["args"]["gpu_time"] for e in encoders if e["cat"] == "render"}
+    assert len(timed) == 1, "some clear-only passes were timed and some were not"
+    assert timed == {True} or all(e["args"].get("estimated") for e in encoders)
     by_commit = defaultdict(list)
     for e in encoders:
         by_commit[e["args"]["cb"]].append(e)
