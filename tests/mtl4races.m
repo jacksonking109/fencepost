@@ -429,6 +429,68 @@ static int run_mixed_event(id<MTLDevice> device, NSString *mode)
     return 0;
 }
 
+/* A Metal 3 reader committed behind an enqueued, uncommitted command buffer starts only once that one is committed.
+ * The Metal 4 writes finish before then, or (-early) the first one's feedback is held back past it. */
+API_AVAILABLE(macos(26.0))
+static int run_mixed_held(id<MTLDevice> device, NSString *mode)
+{
+    enum { Writes = 4 };   /* only the first conflicts; the others make an unfixed scan() keep it */
+    BOOL early = [mode hasSuffix:@"-early"];
+    dispatch_queue_t feedback = dispatch_queue_create("feedback", NULL);
+    MTL4CommandQueueDescriptor *desc = [MTL4CommandQueueDescriptor new];
+    (void)CFBridgingRetain(desc);   /* its dealloc over-releases feedbackQueue (macOS 26.6): keep it */
+    desc.feedbackQueue = feedback;
+    id<MTL4CommandQueue> modern = [device newMTL4CommandQueueWithDescriptor:desc error:NULL];
+    id<MTLCommandQueue> legacy = [device newCommandQueue];
+    MTLResourceOptions options = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> data = [device newBufferWithLength:256 options:options];
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> output = [device newBufferWithLength:64 options:options];
+    __attribute__((objc_precise_lifetime)) id<MTLResidencySet> residency =
+        [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:NULL];
+    id<MTLCommandBuffer> first = [legacy commandBuffer], reader = [legacy commandBuffer];
+    if (!modern || !first || !reader || !data || !output || !residency) return fail("held reader setup failed");
+    [residency addAllocation:data];
+    [residency commit];
+    [modern addResidencySet:residency];
+
+    [first enqueue];
+    id<MTLBlitCommandEncoder> blit = [reader blitCommandEncoder];
+    blit.label = @"Metal 3 reader";
+    [blit copyFromBuffer:data sourceOffset:0 toBuffer:output destinationOffset:0 size:64];
+    [blit endEncoding];
+    [reader commit];
+
+    dispatch_semaphore_t release = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
+    __block atomic_int errors = 0;
+    __block BOOL timely = YES;
+    if (early) dispatch_async(feedback, ^{ timely = wait_cpu(release); });
+    NSMutableArray *allocators = [NSMutableArray new];
+    for (int i = 0; i < Writes; i++) {
+        id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+        id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+        if (!allocator || !cb) return fail("held reader command setup failed");
+        [allocators addObject:allocator];
+        [cb beginCommandBufferWithAllocator:allocator];
+        id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        enc.label = @"Metal 4 writer";
+        [enc fillBuffer:data range:NSMakeRange(64 * i, 64) value:1];
+        [enc endEncoding];
+        [cb endCommandBuffer];
+        submit(modern, cb, done, &errors);
+        if (early) continue;
+        if (!wait_cpu(done)) return fail("held reader feedback timeout");
+        dispatch_sync(feedback, ^{});   /* every feedback handler of this commit has run */
+    }
+    [first commit];
+    if (early) {
+        dispatch_semaphore_signal(release);
+        for (int i = 0; i < Writes; i++) if (!wait_cpu(done)) return fail("held feedback timeout");
+    }
+    [reader waitUntilCompleted];
+    if (!timely) return fail("feedback was not held to the end");
+    return atomic_load(&errors) || reader.status != MTLCommandBufferStatusCompleted ? fail("GPU execution error") : 0;
+}
+
 API_AVAILABLE(macos(26.0))
 static int run_event_churn(id<MTLDevice> device)
 {
@@ -814,6 +876,7 @@ static int run(id<MTLDevice> device, NSString *mode)
     if ([mode hasPrefix:@"load-"]) return run_attachments(device, mode);
     if ([mode hasPrefix:@"store-"]) return run_attachment_stores(device, mode);
     if ([mode hasPrefix:@"stitched"]) return run_stitched(device, mode);
+    if ([mode hasPrefix:@"mixed-held"]) return run_mixed_held(device, mode);
     if ([mode hasPrefix:@"mixed-"]) return run_mixed_event(device, mode);
     if ([mode isEqualToString:@"event-churn"]) return run_event_churn(device);
     if ([mode hasPrefix:@"alias-"]) return run_alias(device, mode);
@@ -978,6 +1041,7 @@ int main(int argc, const char **argv)
                         @"store-depth-discard", @"store-depth", @"store-resolve-separate", @"store-resolve-same",
                         @"stitched", @"stitched-load", @"stitched-writer",
                         @"mixed-3to4", @"mixed-3to4-early", @"mixed-4to3", @"mixed-4to3-early",
+                        @"mixed-held", @"mixed-held-early",
                         @"event-churn", @"alias-placed", @"alias-barrier",
                         @"consumer-buffer", @"consumer-buffers", @"consumer-commits",
                         @"consumer-intervening", @"chain-empty", @"chain-before-blit", @"chain-blit", @"chain-fence",

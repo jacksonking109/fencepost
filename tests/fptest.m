@@ -383,6 +383,23 @@ int main(void)
             ev.signaledValue = 1;
             [hold commit];
             check("CPU sets the waited value while the consumer is held behind its queue", 0, 0);
+
+            /* The same hold with no event: the reader cannot start before hold is committed. */
+            for (int running = 0; running < 2; running++) {
+                hold = [qb commandBuffer];
+                [hold enqueue];
+                t = tex(1, 1);
+                b = newcb(qb, 0); cuse(b, t, RD, nil, nil); [b commit];
+                a = newcb(qa, 1); rclear(a, t, nil, 0, nil, 0); [a commit];
+                if (!running) {
+                    ((id<MTLSharedEvent>)gates.lastObject).signaledValue = 1;   /* a's gate */
+                    [a waitUntilCompleted];
+                    usleep(50000);   /* let the completed handlers run */
+                }
+                [hold commit];
+                check(running ? "held reader let go while the writer still runs"
+                              : "held reader let go after the writer completed", running, 0);
+            }
         }
 
         /* A waiter's completion is passed back to the signal that released it and to the work

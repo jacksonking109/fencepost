@@ -3938,6 +3938,10 @@ static void phase1(fp_cb *c, fp_node **suspended)
 static void queue_submit(fp_queue *q, fp_cb *c)   /* in enqueue order */
 {
     PUSH(q->held, q->nheld, q->cheld, c->uid);
+    /* A command buffer held behind c cannot have started before c's commit, whenever it was committed itself: it
+     * takes c's tick, so work that completed before then is ordered before it. Not once the queue is forced on past
+     * a command buffer that never came: nothing says when that let the rest go. */
+    int forced = 0;
     for (;;) {
         int best = -1;
         for (int i = 0; i < q->nheld; i++) {
@@ -3949,6 +3953,8 @@ static void queue_submit(fp_queue *q, fp_cb *c)   /* in enqueue order */
         if (best < 0) break;
         fp_cb *h = cb_get(q->held[best]);
         q->held[best] = q->held[--q->nheld];
+        if (h->enq != q->enq_next) forced = 1;
+        if (!forced) h->commit_tick = MAX(h->commit_tick, c->commit_tick);
         q->enq_next = h->enq + 1;
         phase1(h, NULL);
     }
