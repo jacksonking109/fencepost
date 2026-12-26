@@ -462,6 +462,22 @@ int main(void)
                 [p waitUntilCompleted];
             }
 
+            /* Set before the signal is even committed, the higher value is what the CPU sees: the work is not done. */
+            {
+                t = tex(1, 1); ev = [dev newSharedEvent];
+                id<MTLSharedEvent> mid = [dev newSharedEvent];
+                [gates addObject:mid];
+                ev.signaledValue = 2;
+                b = newcb(qb, 0); [b encodeWaitForEvent:mid value:1]; [b commit];   /* holds the queue */
+                id<MTLCommandBuffer> p = newcb(qb, 0); rclear(p, t, nil, 0, nil, 0);
+                [p encodeSignalEvent:ev value:1]; [p commit];
+                [ev waitUntilSignaledValue:1 timeoutMS:5000];
+                b = newcb(qc, 0); cuse(b, t, RD, nil, nil); [b commit];
+                check("the CPU had set higher before the signal was committed: it is not known done", 1, 0);
+                mid.signaledValue = 1;
+                [p waitUntilCompleted];
+            }
+
             /* The CPU sets a higher value once the signal has run. Values only rise, so the signal still got to 1
              * first: a waiter for 1 that completes, or a CPU wait for 1, shows that the work before it is done. */
             for (int k = 0; k < 2; k++) {
@@ -471,6 +487,7 @@ int main(void)
                 id<MTLCommandBuffer> p = newcb(qb, 0); rclear(p, t, nil, 0, nil, 0);
                 [p encodeSignalEvent:ev value:1]; [p encodeWaitForEvent:mid value:1]; [p commit];
                 for (int i = 0; i < 5000 && ev.signaledValue < 1; i++) usleep(1000);
+                if (ev.signaledValue < 1) check("setup: the signal of 1 ran before the CPU set 2", -1, 0);
                 ev.signaledValue = 2;
                 if (k) [ev waitUntilSignaledValue:1 timeoutMS:5000];
                 else {

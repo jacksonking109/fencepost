@@ -3658,13 +3658,14 @@ static uint64_t cpu_set_tick(const fp_ev *ev, uint64_t v, uint64_t *val)
     return 0;
 }
 
-/* Whether a CPU set, by tick, may have been what first took ev to v, with a GPU signal of value low as the other way
- * there. Values only rise, so a set to more than low came after that signal. */
-static int cpu_reached(const fp_ev *ev, uint64_t v, uint64_t low, uint64_t tick)
+/* Whether a CPU set, by tick, may have been what first took ev to v, with a GPU signal of value low, committed at
+ * since, as the other way there. Values only rise, so a set to more than low came after that signal, unless it was
+ * made before the signal was committed. */
+static int cpu_reached(const fp_ev *ev, uint64_t v, uint64_t low, uint64_t since, uint64_t tick)
 {
     if (ev->cpu_max < v) return 0;
     uint64_t set, t = cpu_set_tick(ev, v, &set);
-    return !t || (t <= tick && set <= low);
+    return !t || (t <= tick && (set <= low || t < since));
 }
 
 /* force 1 clears waits with no candidate, leaving pending signal dependencies
@@ -3988,9 +3989,10 @@ static int released_by(const fp_node *y, uint64_t src)
         fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
         int gone, nc = event_candidates(ev, y->req_q, w, cand, val, &gone), at_low = 0;
         if (gone) return 0;
-        uint64_t low = UINT64_MAX;
-        for (int a = 0; a < nc; a++) if (cand[a]->commit_tick <= y->done_tick) low = MIN(low, val[a]);
-        if (cpu_reached(ev, w.val, low, y->done_tick)) return 0;   /* also a set at the completion's tick */
+        uint64_t low = UINT64_MAX, since = 0;
+        for (int a = 0; a < nc; a++)
+            if (cand[a]->commit_tick <= y->done_tick && val[a] < low) { low = val[a]; since = cand[a]->commit_tick; }
+        if (cpu_reached(ev, w.val, low, since, y->done_tick)) return 0;   /* also a set at the completion's tick */
         for (int a = 0; a < nc; a++)
             if (cand[a]->commit_tick <= y->done_tick && val[a] == low) {
                 if (cand[a]->uid != src) return 0;
@@ -7395,9 +7397,9 @@ static void mtl4_retire_waits(fp_queue *q, uint64_t limit)
         fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
         int gone, nc = event_candidates(event, q, wait, cand, val, &gone), tie = 0;
         if (gone || !nc) continue;
-        uint64_t low = UINT64_MAX;
-        for (int a = 0; a < nc; a++) low = MIN(low, val[a]);
-        if (cpu_reached(event, wait.val, low, UINT64_MAX)) continue;
+        uint64_t low = UINT64_MAX, since = 0;
+        for (int a = 0; a < nc; a++) if (val[a] < low) { low = val[a]; since = cand[a]->commit_tick; }
+        if (cpu_reached(event, wait.val, low, since, UINT64_MAX)) continue;
         fp_node *signal = NULL;
         for (int a = 0; a < nc; a++)
             if (val[a] == low) { tie |= signal != NULL; signal = cand[a]; }
@@ -7843,9 +7845,9 @@ static void cpu_saw_value(fp_ev *ev, uint64_t value)   /* lock held */
     fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
     int gone, nc = event_candidates(ev, NULL, w, cand, val, &gone);
     if (gone || !nc) return;
-    uint64_t low = UINT64_MAX;
-    for (int a = 0; a < nc; a++) low = MIN(low, val[a]);
-    if (cpu_reached(ev, value, low, UINT64_MAX)) return;
+    uint64_t low = UINT64_MAX, since = 0;
+    for (int a = 0; a < nc; a++) if (val[a] < low) { low = val[a]; since = cand[a]->commit_tick; }
+    if (cpu_reached(ev, value, low, since, UINT64_MAX)) return;
     fp_node *sig = NULL;
     for (int a = 0; a < nc; a++)
         if (val[a] == low) {
