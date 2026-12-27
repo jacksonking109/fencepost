@@ -547,10 +547,13 @@ static int run_mixed_held(id<MTLDevice> device, NSString *mode)
 
 /* A writer signals 1 and its completion feedback is held back. The CPU then sets the event to 2, or (-same) to 1. A
  * waiter for 1 completes, then another queue reads. Set to 2, only the signal can have released the waiter, so the
- * write has finished; set to 1, the CPU may have. */
+ * write has finished; set to 1, the CPU may have.
+ * cpu-wait: the CPU waits for the signal instead, which shows that the write has finished. Not if the signal came before
+ * the write (-early), and not without the wait (-none). */
 API_AVAILABLE(macos(26.0))
-static int run_event_set(id<MTLDevice> device, BOOL same)
+static int run_event_set(id<MTLDevice> device, NSString *mode)
 {
+    BOOL same = [mode hasSuffix:@"-same"], cpu = [mode hasPrefix:@"cpu-wait"], early = [mode hasSuffix:@"-early"];
     dispatch_queue_t feedback[] = {dispatch_queue_create("held feedback", NULL), dispatch_queue_create("feedback", NULL)};
     id<MTL4CommandQueue> queues[3];   /* writer, waiter, reader */
     MTL4CommandQueueDescriptor *desc = [MTL4CommandQueueDescriptor new];
@@ -573,6 +576,7 @@ static int run_event_set(id<MTLDevice> device, BOOL same)
     dispatch_async(feedback[0], ^{ timely = wait_cpu(release); });
     NSMutableArray *allocators = [NSMutableArray new];
     for (int i = 0; i < 3; i++) {
+        if (cpu && i == 1) continue;   /* no waiter on the GPU */
         desc.feedbackQueue = feedback[i > 0];
         queues[i] = [device newMTL4CommandQueueWithDescriptor:desc error:NULL];
         id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
@@ -587,9 +591,15 @@ static int run_event_set(id<MTLDevice> device, BOOL same)
         [enc endEncoding];
         [cb endCommandBuffer];
         if (i == 1) [queues[i] waitForEvent:event value:1];
+        if (!i && early) [queues[i] signalEvent:event value:1];
         submit(queues[i], cb, i ? done : held, &errors);
         if (!i) {
-            [queues[i] signalEvent:event value:1];
+            if (!early) [queues[i] signalEvent:event value:1];
+            if (cpu) {
+                if (![mode hasSuffix:@"-none"] && ![event waitUntilSignaledValue:1 timeoutMS:5000])
+                    return fail("event was not signaled");
+                continue;
+            }
             for (int spin = 0; spin < 5000 && event.signaledValue < 1; spin++) usleep(1000);
             if (event.signaledValue < 1) return fail("event was not signaled");
             event.signaledValue = same ? 1 : 2;
@@ -989,7 +999,7 @@ static int run(id<MTLDevice> device, NSString *mode)
     if ([mode hasPrefix:@"load-"]) return run_attachments(device, mode);
     if ([mode hasPrefix:@"store-"]) return run_attachment_stores(device, mode);
     if ([mode hasPrefix:@"stitched"]) return run_stitched(device, mode);
-    if ([mode hasPrefix:@"event-set"]) return run_event_set(device, [mode hasSuffix:@"-same"]);
+    if ([mode hasPrefix:@"event-set"] || [mode hasPrefix:@"cpu-wait"]) return run_event_set(device, mode);
     if ([mode hasPrefix:@"mixed-held"]) return run_mixed_held(device, mode);
     if ([mode hasPrefix:@"mixed-"]) return run_mixed_event(device, mode);
     if ([mode isEqualToString:@"event-churn"]) return run_event_churn(device);
@@ -1157,6 +1167,7 @@ int main(int argc, const char **argv)
                         @"stitched", @"stitched-load", @"stitched-writer",
                         @"mixed-3to4", @"mixed-3to4-early", @"mixed-4to3", @"mixed-4to3-early",
                         @"mixed-held", @"mixed-held-early", @"event-set", @"event-set-same",
+                        @"cpu-wait", @"cpu-wait-early", @"cpu-wait-none",
                         @"event-churn", @"alias-placed", @"alias-barrier",
                         @"consumer-buffer", @"consumer-buffers", @"consumer-commits",
                         @"consumer-intervening", @"chain-empty", @"chain-before-blit", @"chain-blit", @"chain-fence",

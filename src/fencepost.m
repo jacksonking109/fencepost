@@ -7383,6 +7383,18 @@ static void mtl4_retire_signals(fp_queue *q, uint64_t limit)
     mtl4_compact_signals(q);
 }
 
+/* The queue passed this signal: the work before it is done, whether or not its feedback has come. */
+static void mtl4_signal_passed(fp_node *signal)
+{
+    fp_queue *producer = signal->req_q;
+    for (fp_node *p = signal; p && p->queue_seq >= producer->mtl4_event_completed_through;
+         p = node_get(p->mtl4_previous)) {
+        if (p->kind == FPK_SIGNAL) continue;   /* signal retirement has its own completion checkpoint */
+        if (!p->done_tick) p->done_tick = g_tick;
+    }
+    producer->mtl4_event_completed_through = MAX(producer->mtl4_event_completed_through, signal->queue_seq + 1);
+}
+
 /* Keep queue waits active for every submission until GPU progress confirms
  * they passed. Completion also proves the resolved signal's prefix finished,
  * even when feedback delivery on the signaling queue lags this callback. */
@@ -7404,14 +7416,7 @@ static void mtl4_retire_waits(fp_queue *q, uint64_t limit)
         fp_node *signal = NULL;
         for (int a = 0; a < nc; a++)
             if (val[a] == low) { tie |= signal != NULL; signal = cand[a]; }
-        if (tie || !signal->mtl4) continue;
-        fp_queue *producer = signal->req_q;
-        for (fp_node *p = signal; p && p->queue_seq >= producer->mtl4_event_completed_through;
-             p = node_get(p->mtl4_previous)) {
-            if (p->kind == FPK_SIGNAL) continue;   /* signal retirement has its own completion checkpoint */
-            if (!p->done_tick) p->done_tick = g_tick;
-        }
-        producer->mtl4_event_completed_through = MAX(producer->mtl4_event_completed_through, signal->queue_seq + 1);
+        if (!tie && signal->mtl4) mtl4_signal_passed(signal);
     }
     if (retired) {
         q->mtl4_nwaits -= retired;
@@ -7855,7 +7860,8 @@ static void cpu_saw_value(fp_ev *ev, uint64_t value)   /* lock held */
             if (sig) return;   /* a tie: either may have got there */
             sig = cand[a];
         }
-    if (sig->mtl4 || sig->done_tick) return;
+    if (sig->mtl4) { mtl4_signal_passed(sig); return; }   /* its feedback may come later */
+    if (sig->done_tick) return;
     sig->done_tick = g_tick;
     sig->done_seen = 1;
     if (sig->aseq) pass_back(sig);   /* otherwise analyse() does it */

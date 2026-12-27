@@ -479,7 +479,8 @@ in Xcode. Metal 4 game capture under Wine and simultaneous native ends on the sa
     the end: the signal that released one of its event waits (when that signal is the only one that could have, and
     no CPU set reached the value first), the work before that signal on its queue, and fences updated after the
     fragment stage, transitively. A `waitUntilSignaledValue:timeoutMS:` that returns `YES` counts the same way for the
-    one signal that reaches the value. Metal 3 command buffers only, and only when their status is Completed.
+    one signal that reaches the value. Metal 3 command buffers only, and only when their status is Completed. On
+    Metal 4, that wait marks the work before the signal on its own queue done, even when commit feedback comes later.
 - **Ancestor sets:** for each node and stage, fencepost keeps a bitset of everything ordered before it, over a sliding
   window of 4096 nodes. A query is one bit test.
 - **When analysis runs:** at `commit`. A node whose event wait is not yet signalled waits until it is, or until the CPU
