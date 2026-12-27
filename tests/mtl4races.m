@@ -198,12 +198,12 @@ static int run_consumer_barriers(id<MTLDevice> device, NSString *mode)
 
 /* An encoder copies, then a barrier inside it makes its dispatch wait for the copy, then a queue barrier makes the next
  * encoder's copy wait for the dispatch. The two chain only through a dispatch that both cover: -missing leaves out the
- * inner barrier, -empty the dispatch, and -late copies after the inner barrier. -producer ends the first encoder with
+ * inner barrier, -empty the dispatch, -late copies after the inner barrier and -after dispatches before it. -producer ends the first encoder with
  * the queue barrier instead. */
 API_AVAILABLE(macos(26.0))
 static int run_intra(id<MTLDevice> device, NSString *mode)
 {
-    BOOL late = [mode hasSuffix:@"-late"], producer = [mode hasSuffix:@"-producer"];
+    BOOL late = [mode hasSuffix:@"-late"], after = [mode hasSuffix:@"-after"], producer = [mode hasSuffix:@"-producer"];
     id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
     id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
     id<MTL4CommandBuffer> cb = [device newCommandBuffer];
@@ -229,7 +229,7 @@ static int run_intra(id<MTLDevice> device, NSString *mode)
     [cb beginCommandBufferWithAllocator:allocator];
     id<MTL4ComputeCommandEncoder> first = [cb computeCommandEncoder];
     if (!late) [first fillBuffer:data range:NSMakeRange(0, 64) value:1];
-    if (![mode hasSuffix:@"-missing"])
+    if (![mode hasSuffix:@"-missing"] && !after)
         [first barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
                        visibilityOptions:MTL4VisibilityOptionDevice];
     if (late) [first fillBuffer:data range:NSMakeRange(0, 64) value:1];
@@ -238,6 +238,8 @@ static int run_intra(id<MTLDevice> device, NSString *mode)
         [first setArgumentTable:table];
         [first dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     }
+    if (after) [first barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
+                              visibilityOptions:MTL4VisibilityOptionDevice];
     if (producer) [first barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageBlit
                           visibilityOptions:MTL4VisibilityOptionDevice];
     [first endEncoding];
@@ -245,6 +247,65 @@ static int run_intra(id<MTLDevice> device, NSString *mode)
     if (!producer) [second barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageBlit
                                  visibilityOptions:MTL4VisibilityOptionDevice];
     [second copyFromBuffer:data sourceOffset:0 toBuffer:output destinationOffset:0 size:64];
+    [second endEncoding];
+    [cb endCommandBuffer];
+    return commit_and_wait(queue, cb);
+}
+
+/* One encoder copies and updates a fence. The next waits for it before its own copies, then a barrier inside it makes
+ * its dispatches wait for those: they may read what the first one wrote. -late has the barrier before the wait, which
+ * orders nothing. -many has 2,000 such barriers for both stages, which a check that follows every one from every
+ * other cannot finish in time. */
+API_AVAILABLE(macos(26.0))
+static int run_inner(id<MTLDevice> device, NSString *mode)
+{
+    BOOL late = [mode hasSuffix:@"-late"], many = [mode hasSuffix:@"-many"];
+    enum { READS = 64 };
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+    id<MTLFunction> function = [[device newLibraryWithSource:kernels options:nil error:NULL] newFunctionWithName:@"word"];
+    id<MTLComputePipelineState> pipeline = function ? [device newComputePipelineStateWithFunction:function error:NULL] : nil;
+    MTL4ArgumentTableDescriptor *layout = [MTL4ArgumentTableDescriptor new];
+    layout.maxBufferBindCount = 2;
+    id<MTL4ArgumentTable> table = [device newArgumentTableWithDescriptor:layout error:NULL];
+    id<MTLResidencySet> residency = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:NULL];
+    __attribute__((objc_precise_lifetime)) id<MTLFence> fence = [device newFence];
+    NSMutableArray<id<MTLBuffer>> *data = [NSMutableArray new];   /* and two to scribble on */
+    for (int i = 0; i < READS + 2; i++) {
+        id<MTLBuffer> buffer = [device newBufferWithLength:64 options:MTLResourceStorageModePrivate];
+        if (!buffer) return fail("inner barrier buffer failed");
+        [data addObject:buffer];
+        [residency addAllocation:buffer];
+    }
+    if (!queue || !allocator || !cb || !pipeline || !table || !residency || !fence) return fail("inner barrier setup failed");
+    [residency commit];
+    [queue addResidencySet:residency];
+    MTLStages both = MTLStageBlit | MTLStageDispatch;
+    int reads = many ? READS : 1;
+
+    [cb beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> first = [cb computeCommandEncoder];
+    for (int i = 0; i < reads; i++) [first fillBuffer:data[i] range:NSMakeRange(0, 64) value:1];
+    [first updateFence:fence afterEncoderStages:MTLStageBlit];
+    [first endEncoding];
+    id<MTL4ComputeCommandEncoder> second = [cb computeCommandEncoder];
+    if (late) [second barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
+                              visibilityOptions:MTL4VisibilityOptionDevice];
+    [second waitForFence:fence beforeEncoderStages:many ? both : MTLStageBlit];
+    for (int i = 0; !late && i < (many ? 2000 : 1); i++) {
+        [second fillBuffer:data[READS] range:NSMakeRange(0, 64) value:1];
+        [second barrierAfterEncoderStages:many ? both : MTLStageBlit beforeEncoderStages:many ? both : MTLStageDispatch
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+    [second setComputePipelineState:pipeline];
+    [second setArgumentTable:table];
+    [table setAddress:data[READS + 1].gpuAddress atIndex:1];
+    for (int i = 0; i < reads; i++) {
+        [table setAddress:data[i].gpuAddress atIndex:0];
+        [second dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        if (many) [second barrierAfterEncoderStages:both beforeEncoderStages:both visibilityOptions:MTL4VisibilityOptionDevice];
+    }
     [second endEncoding];
     [cb endCommandBuffer];
     return commit_and_wait(queue, cb);
@@ -679,11 +740,12 @@ static int run_attachments(id<MTLDevice> device, NSString *mode)
     [residency commit];
     [queue addResidencySet:residency];
 
-    BOOL fences = [mode hasPrefix:@"load-fence-"], drawless = [mode hasSuffix:@"-drawless"];
+    BOOL fences = [mode hasPrefix:@"load-fence-"], drawless = [mode hasSuffix:@"-drawless"] || [mode hasSuffix:@"-intra"];
     BOOL early = ![mode hasSuffix:@"-late"], producer = [mode hasPrefix:@"load-producer"];
     BOOL multiple = [mode hasSuffix:@"-multiple"];
     BOOL before = [mode hasSuffix:@"-before"];         /* producer sync before the pass's draw */
     BOOL split = [mode hasSuffix:@"-split"];           /* waits before and between draws */
+    BOOL intra = [mode hasSuffix:@"-intra"];           /* wait before Vertex, then a Vertex to Fragment barrier */
     BOOL splitLate = [mode hasSuffix:@"-late-split"];  /* the early wait's update misses the store */
     __attribute__((objc_precise_lifetime)) id<MTLFence> first = fences ? [device newFence] : nil;
     __attribute__((objc_precise_lifetime)) id<MTLFence> second = (multiple || split) ? [device newFence] : nil;
@@ -694,7 +756,7 @@ static int run_attachments(id<MTLDevice> device, NSString *mode)
         desc.colorAttachments[0].texture = target;
         desc.colorAttachments[0].loadAction = pass ? MTLLoadActionLoad : MTLLoadActionClear;
         /* The producer-early cases race on the load; keep the consumer's store out of the verdict. */
-        desc.colorAttachments[0].storeAction = (pass && before) ? MTLStoreActionDontCare : MTLStoreActionStore;
+        desc.colorAttachments[0].storeAction = (pass && (before || intra)) ? MTLStoreActionDontCare : MTLStoreActionStore;
         id<MTL4RenderCommandEncoder> draw = [cb renderCommandEncoderWithDescriptor:desc];
         if (!draw) return fail("render encoder creation failed");
         draw.label = pass ? @"load" : @"clear";
@@ -705,7 +767,10 @@ static int run_attachments(id<MTLDevice> device, NSString *mode)
                                   visibilityOptions:MTL4VisibilityOptionDevice];
         }
         if (pass && early) {
-            if (first) [draw waitForFence:first beforeEncoderStages:MTLStageFragment];
+            if (first) [draw waitForFence:first beforeEncoderStages:intra ? MTLStageVertex : MTLStageFragment];
+            if (intra) [draw barrierAfterEncoderStages:MTLStageVertex beforeEncoderStages:MTLStageFragment
+                                     visibilityOptions:MTL4VisibilityOptionDevice];
+            else if (first) ;
             else if (!producer) [draw barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageFragment
                         visibilityOptions:MTL4VisibilityOptionDevice];
             if (!split && second) [draw waitForFence:second beforeEncoderStages:MTLStageFragment];
@@ -1004,6 +1069,7 @@ static int run(id<MTLDevice> device, NSString *mode)
     if ([mode hasPrefix:@"mixed-"]) return run_mixed_event(device, mode);
     if ([mode isEqualToString:@"event-churn"]) return run_event_churn(device);
     if ([mode hasPrefix:@"alias-"]) return run_alias(device, mode);
+    if ([mode hasPrefix:@"intra-fence"]) return run_inner(device, mode);
     if ([mode hasPrefix:@"intra-"]) return run_intra(device, mode);
     if ([mode hasPrefix:@"consumer-"] || [mode hasPrefix:@"chain-"]) return run_consumer_barriers(device, mode);
 
@@ -1172,6 +1238,7 @@ int main(int argc, const char **argv)
                         @"consumer-buffer", @"consumer-buffers", @"consumer-commits",
                         @"consumer-intervening", @"chain-empty", @"chain-before-blit", @"chain-blit", @"chain-fence",
                         @"intra-chain", @"intra-producer", @"intra-missing", @"intra-empty", @"intra-late",
+                        @"intra-after", @"intra-fence", @"intra-fence-late", @"intra-fence-many", @"load-fence-intra",
                         @"copy-compute", @"copy-compute-async", @"copy-render", @"copy-render-async", @"rw-texture"]
                        containsObject:mode])
             return fail("expected a named Metal 4 race case");

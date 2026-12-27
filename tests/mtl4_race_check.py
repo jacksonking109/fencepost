@@ -25,6 +25,8 @@ WHY = {
     "compiler-race": "no Metal 4 ordering covers Dispatch -> Dispatch",
     "load-late": "queue barrier Fragment -> Fragment does not order Fragment -> Fragment",
     "load-fence-late": "no Metal 4 ordering covers Fragment -> Fragment",
+    "load-fence-intra": "no Metal 4 ordering covers Fragment -> Fragment",
+    "intra-fence-late": "no Metal 4 ordering covers Blit -> Dispatch",
     "load-fence-before": "no Metal 4 ordering covers Fragment -> Fragment",
     "load-fence-late-split": "no Metal 4 ordering covers Fragment -> Fragment",
     "load-producer-before": "queue barrier Fragment -> Fragment does not order Fragment -> Fragment",
@@ -37,7 +39,7 @@ WHY = {
     "consumer-intervening": "no Metal 4 ordering covers Dispatch -> Dispatch",
     "chain-empty": "no Metal 4 ordering covers Dispatch -> Dispatch",
     "chain-before-blit": "no Metal 4 ordering covers Dispatch -> Dispatch",
-    **{f"intra-{case}": "queue barrier Dispatch -> Blit does not order Blit -> Blit" for case in ("missing", "empty", "late")},
+    **{f"intra-{case}": "queue barrier Dispatch -> Blit does not order Blit -> Blit" for case in ("missing", "empty", "late", "after")},
     "copy-compute": "no Metal 4 ordering covers Dispatch -> Dispatch",
     "copy-compute-async": "no Metal 4 ordering covers Dispatch -> Dispatch",
     "copy-render": "no Metal 4 ordering covers Fragment -> Dispatch",
@@ -141,6 +143,7 @@ def check_suite(arch, directory):
                  "consumer-buffer", "consumer-buffers", "consumer-commits",
                  "consumer-intervening", "chain-empty", "chain-before-blit", "chain-blit", "chain-fence",
                  "intra-chain", "intra-producer", "intra-missing", "intra-empty", "intra-late",
+                 "intra-after", "intra-fence", "intra-fence-late", "intra-fence-many", "load-fence-intra",
                  "copy-compute", "copy-compute-async", "copy-render", "copy-render-async", "rw-texture"):
         check_case(arch, directory, "mtl4races", mode, env)
     possible = directory / "rw"
@@ -164,4 +167,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="fencepost-mtl4-races-") as directory:
         check_suite(args.arch, Path(directory))
-    print(f"{args.arch}: 75 Metal 4 verdicts {RUNS} times each, race ring dump and clean benchmark passed")
+    print(f"{args.arch}: 80 Metal 4 verdicts {RUNS} times each, race ring dump and clean benchmark passed")

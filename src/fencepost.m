@@ -3139,7 +3139,7 @@ static fp4_prefix fp4_previous_prefix(const fp_node *n)
  * the older work behind a cut, so recording a barrier never builds N edges.
  * Epochs separate commands before and after each synchronization operation. */
 static int fp4_reaches(fp_node *from, int from_stage, uint32_t from_epoch,
-                       fp_node *to, int to_stage, uint32_t to_epoch)
+                       fp_node *to, int to_stage, uint32_t to_epoch, int to_load)
 {
     if (from->done_tick && from->done_tick < to->commit_tick) return 1;
     g_fp4_query++;
@@ -3179,14 +3179,17 @@ static int fp4_reaches(fp_node *from, int from_stage, uint32_t from_epoch,
                 if (fp4_walk_prefix(n, n->mtl4_prefixes->cut[a][v.stage], FP4_STAGE(a), from, from_stage, from_epoch))
                     return 1;
         }
-        for (int i = 0; i < n->mtl4_nsync; i++) {
+        unsigned intra = 0;   /* newest first: a barrier waits for all that an older one with the same stage does */
+        for (int i = n->mtl4_nsync - 1; i >= 0; i--) {
             const fp4_sync *sync = &n->mtl4_sync[i];
             if (sync->epoch >= v.epoch || !(sync->before & FP4_STAGE(v.stage))) continue;
             if (sync->kind == FP4_CONSUMER) {
                 if (fp4_walk_prefix(n, fp4_previous_prefix(n), sync->after, from, from_stage, from_epoch))
                     return 1;
             } else if (sync->kind == FP4_INTRA) {   /* what the barrier waits for is earlier work of this encoder */
-                fp4_push_visit(n, sync->after, sync->epoch, 0);
+                if (to_load && n == to) continue;   /* it orders later commands; a pass loads at its start */
+                if (sync->after & ~intra) fp4_push_visit(n, sync->after & ~intra, sync->epoch, 0);
+                intra |= sync->after;
             } else if (sync->kind == FP4_FENCE_WAIT) {
                 for (fp_node *p = node_get(n->mtl4_previous); p && p->aseq >= from->aseq;
                      p = node_get(p->mtl4_previous)) {
@@ -3241,8 +3244,8 @@ static int fp4_barrier_stages(fp_node *x, fp_node *y)
             uint32_t last = x->mtl4_last[a];
             uint32_t before_store = a == FP4_FRAGMENT && last == x->mtl4_store_epoch
                 ? fp4_last_work_before(x, a, last - 1) : 0;
-            if (!fp4_reaches(x, a, last, y, b, y->mtl4_first[b]) ||
-                (before_store && !fp4_reaches(x, a, before_store, y, b, y->mtl4_first[b]))) {
+            if (!fp4_reaches(x, a, last, y, b, y->mtl4_first[b], 0) ||
+                (before_store && !fp4_reaches(x, a, before_store, y, b, y->mtl4_first[b], 0))) {
                 covered = 0;
                 break;
             }
@@ -3264,7 +3267,7 @@ static int ordered(const fp_ent *e, fp_node *x, fp_node *y, const fp_acc *a)
     }
     int from_stage = e->a.mtl4_stage ? __builtin_ctz(e->a.mtl4_stage) : e->a.sl;
     int to_stage = a->mtl4_stage ? __builtin_ctz(a->mtl4_stage) : a->sf;
-    return fp4_reaches(x, from_stage, e->a.last_epoch, y, to_stage, a->first_epoch);
+    return fp4_reaches(x, from_stage, e->a.last_epoch, y, to_stage, a->first_epoch, a->via == VIA_ATT_LOAD);
 }
 
 static int same_range(const fp_acc *a, const fp_acc *b)
