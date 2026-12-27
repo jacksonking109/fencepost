@@ -508,7 +508,9 @@ The summary reports blind spots where it can identify them.
 - **Resource history:** each resource keeps up to 512 reads and 512 writes for later checks (`FENCEPOST_HISTORY`).
   A full list first drops finished entries and entries ordered before a newer access that covers them. If it is
   still over three quarters full, the oldest entries go: later accesses are not checked against them, and the
-  summary counts them (`history_drops`) and names the resources that lost the most.
+  summary counts them (`history_drops`) and names the resources that lost the most. On Metal 4 that can be a read that
+  is still running: in our test, a write that raced with it was reported after 500 later reads of the same buffer, and
+  missed after 520. `FENCEPOST_HISTORY=4096` caught it after 600.
 - **Event signals** are taken to follow all earlier work on their queue.
 - **Event waits** are judged with the signals and CPU sets known when the wait is analysed. A signal committed
   later that would have released it first is not seen. A program that lowers an event's value is outside these
@@ -612,9 +614,9 @@ Prebuilt (universal: Apple Silicon and x86_64/Rosetta, macOS 13+) on the
 macOS then refuses to load the library ("library load disallowed by system policy"); clear the mark after extracting:
 
 ```
-tar -xzf fencepost-0.4.2-macos.tar.gz
-xattr -dr com.apple.quarantine fencepost-0.4.2-macos
-fencepost-0.4.2-macos/fencepost run your-metal-program
+tar -xzf fencepost-0.4.3-macos.tar.gz
+xattr -dr com.apple.quarantine fencepost-0.4.3-macos
+fencepost-0.4.3-macos/fencepost run your-metal-program
 ```
 
 The archive also holds the trigger tools: `fencepost-trigger` (command line) and `Fencepost Trigger.app` (menu-bar
@@ -632,7 +634,7 @@ below assume Apple silicon with Rosetta installed.
 ```sh
 git clone https://github.com/jacksonking109/fencepost && cd fencepost
 ./build.sh
-./build.sh release 0.4.2  # also build a stripped release archive
+./build.sh release 0.4.3  # also build a stripped release archive
 ```
 
 Run the detector, trace, ring, trigger and capture checks on each slice.
@@ -711,7 +713,7 @@ pipeline retries and simulated feedback errors. `mtl4frames --long` exercises fr
 
 ## Results so far
 
-**Metal 4 on arm64 and Rosetta (0.4.1).** All 63 race verdicts passed three times per slice.
+**Metal 4 on arm64 and Rosetta (0.4.3).** All 75 race verdicts passed three times per slice.
 The detector caught the missing barrier, wrong-stage barrier, premature event signal and missing aliasing barrier.
 The frame workload and the 10,000-draw benchmark produced zero race reports.
 
