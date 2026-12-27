@@ -37,6 +37,7 @@ WHY = {
     "consumer-intervening": "no Metal 4 ordering covers Dispatch -> Dispatch",
     "chain-empty": "no Metal 4 ordering covers Dispatch -> Dispatch",
     "chain-before-blit": "no Metal 4 ordering covers Dispatch -> Dispatch",
+    **{f"intra-{case}": "queue barrier Dispatch -> Blit does not order Blit -> Blit" for case in ("missing", "empty", "late")},
     "copy-compute": "no Metal 4 ordering covers Dispatch -> Dispatch",
     "copy-compute-async": "no Metal 4 ordering covers Dispatch -> Dispatch",
     "copy-render": "no Metal 4 ordering covers Fragment -> Dispatch",
@@ -136,6 +137,7 @@ def check_suite(arch, directory):
                  "event-churn", "alias-placed", "alias-barrier",
                  "consumer-buffer", "consumer-buffers", "consumer-commits",
                  "consumer-intervening", "chain-empty", "chain-before-blit", "chain-blit", "chain-fence",
+                 "intra-chain", "intra-producer", "intra-missing", "intra-empty", "intra-late",
                  "copy-compute", "copy-compute-async", "copy-render", "copy-render-async", "rw-texture"):
         check_case(arch, directory, "mtl4races", mode, env)
     possible = directory / "rw"
@@ -159,4 +161,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="fencepost-mtl4-races-") as directory:
         check_suite(args.arch, Path(directory))
-    print(f"{args.arch}: 67 Metal 4 verdicts {RUNS} times each, race ring dump and clean benchmark passed")
+    print(f"{args.arch}: 72 Metal 4 verdicts {RUNS} times each, race ring dump and clean benchmark passed")

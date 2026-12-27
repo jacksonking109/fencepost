@@ -268,7 +268,8 @@ buffers and commits. [Apple's consumer barrier reference](https://developer.appl
 
 A producer barrier orders earlier commands in its own encoder before work at the specified stages in later
 encoders. Two barriers chain through a shared stage only if both cover an operation in that stage, which can
-be a fence update or wait. Fences order covered work on the same queue. Queue event signals and waits order
+be a fence update or wait. A barrier between stages inside one encoder (`barrierAfterEncoderStages:`) chains with the
+others in the same way. Fences order covered work on the same queue. Queue event signals and waits order
 work across queues, including between Metal 3 and Metal 4. Commit feedback orders completed work before a
 later submission. The trace summary counts waits with missing event records in `event_wait_lookup_misses`
 and waits whose signal history has become unavailable in `event_wait_unknown_signals`. These waits resolve

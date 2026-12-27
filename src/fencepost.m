@@ -3185,6 +3185,8 @@ static int fp4_reaches(fp_node *from, int from_stage, uint32_t from_epoch,
             if (sync->kind == FP4_CONSUMER) {
                 if (fp4_walk_prefix(n, fp4_previous_prefix(n), sync->after, from, from_stage, from_epoch))
                     return 1;
+            } else if (sync->kind == FP4_INTRA) {   /* what the barrier waits for is earlier work of this encoder */
+                fp4_push_visit(n, sync->after, sync->epoch, 0);
             } else if (sync->kind == FP4_FENCE_WAIT) {
                 for (fp_node *p = node_get(n->mtl4_previous); p && p->aseq >= from->aseq;
                      p = node_get(p->mtl4_previous)) {
