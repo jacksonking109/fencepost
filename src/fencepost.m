@@ -7849,8 +7849,9 @@ static void h_ev_set(id self, SEL _cmd, uint64_t v)
 /* The CPU saw an event reach value (waitUntilSignaledValue returned YES). Values only rise, so the
  * signal that got there is the lowest-valued one at or above it. If that is a single GPU signal, and
  * no CPU set may have got there first, it has completed: mark it done now and pass that back to the work
- * before it. Work committed after the wait is then ordered after it. */
-static void cpu_saw_value(fp_ev *ev, uint64_t value)   /* lock held */
+ * before it. Work committed after the wait is then ordered after it. now: the event's value since. Below that signal's,
+ * something fencepost cannot see got it to value: another process, or a second event object for the same handle. */
+static void cpu_saw_value(fp_ev *ev, uint64_t value, uint64_t now)   /* lock held */
 {
     fp_evwait w = { .val = value };
     fp_node *cand[FP_MAXQ]; uint64_t val[FP_MAXQ];
@@ -7858,7 +7859,7 @@ static void cpu_saw_value(fp_ev *ev, uint64_t value)   /* lock held */
     if (gone || !nc) return;
     uint64_t low = UINT64_MAX, since = 0;
     for (int a = 0; a < nc; a++) if (val[a] < low) { low = val[a]; since = cand[a]->commit_tick; }
-    if (cpu_reached(ev, value, low, since, UINT64_MAX)) return;
+    if (now < low || cpu_reached(ev, value, low, since, UINT64_MAX)) return;
     fp_node *sig = NULL;
     for (int a = 0; a < nc; a++)
         if (val[a] == low) {
@@ -7883,8 +7884,9 @@ static BOOL h_ev_wait_signaled(id self, SEL _cmd, uint64_t value, uint64_t timeo
         BOOL signaled = original(self, _cmd, value, timeout);
         if (start) trace_wait_end(frame, start, _cmd, "cpu wait", 0, !signaled);
         if (signaled && owner) {
+            uint64_t now = [(id<MTLSharedEvent>)self signaledValue];
             pthread_mutex_lock(&g_lock);
-            cpu_saw_value(&owner->history, value);
+            cpu_saw_value(&owner->history, value, now);
             pthread_mutex_unlock(&g_lock);
         }
         return signaled;

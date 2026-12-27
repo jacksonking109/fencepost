@@ -610,11 +610,13 @@ static int run_mixed_held(id<MTLDevice> device, NSString *mode)
  * waiter for 1 completes, then another queue reads. Set to 2, only the signal can have released the waiter, so the
  * write has finished; set to 1, the CPU may have.
  * cpu-wait: the CPU waits for the signal instead, which shows that the write has finished. Not if the signal came before
- * the write (-early), and not without the wait (-none). */
+ * the write (-early), and not without the wait (-none). Nor if another object for the same event released the wait
+ * (-shared): the write has not even started, and its signal would be a higher one. */
 API_AVAILABLE(macos(26.0))
 static int run_event_set(id<MTLDevice> device, NSString *mode)
 {
-    BOOL same = [mode hasSuffix:@"-same"], cpu = [mode hasPrefix:@"cpu-wait"], early = [mode hasSuffix:@"-early"];
+    BOOL same = [mode hasSuffix:@"-same"], cpu = [mode hasPrefix:@"cpu-wait"], early = [mode hasSuffix:@"-early"],
+         shared = [mode hasSuffix:@"-shared"];
     dispatch_queue_t feedback[] = {dispatch_queue_create("held feedback", NULL), dispatch_queue_create("feedback", NULL)};
     id<MTL4CommandQueue> queues[3];   /* writer, waiter, reader */
     MTL4CommandQueueDescriptor *desc = [MTL4CommandQueueDescriptor new];
@@ -630,6 +632,10 @@ static int run_event_set(id<MTLDevice> device, NSString *mode)
     [residency addAllocation:data];
     [residency addAllocation:other];
     [residency commit];
+    __attribute__((objc_precise_lifetime)) id<MTLSharedEvent> gate = [device newSharedEvent];
+    __attribute__((objc_precise_lifetime)) id<MTLSharedEvent> twin =
+        shared ? [device newSharedEventWithHandle:[event newSharedEventHandle]] : nil;
+    if (!gate || (shared && !twin)) return fail("event set event setup failed");
     dispatch_semaphore_t release = dispatch_semaphore_create(0), held = dispatch_semaphore_create(0);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block atomic_int errors = 0;
@@ -653,9 +659,11 @@ static int run_event_set(id<MTLDevice> device, NSString *mode)
         [cb endCommandBuffer];
         if (i == 1) [queues[i] waitForEvent:event value:1];
         if (!i && early) [queues[i] signalEvent:event value:1];
+        if (shared) [queues[i] waitForEvent:gate value:1];   /* the write and the read start together */
         submit(queues[i], cb, i ? done : held, &errors);
         if (!i) {
-            if (!early) [queues[i] signalEvent:event value:1];
+            if (!early) [queues[i] signalEvent:event value:shared ? 2 : 1];
+            if (shared) twin.signaledValue = 1;
             if (cpu) {
                 if (![mode hasSuffix:@"-none"] && ![event waitUntilSignaledValue:1 timeoutMS:5000])
                     return fail("event was not signaled");
@@ -666,6 +674,7 @@ static int run_event_set(id<MTLDevice> device, NSString *mode)
             event.signaledValue = same ? 1 : 2;
             continue;
         }
+        if (i == 2) gate.signaledValue = 1;
         if (!wait_cpu(done)) return fail("event set feedback timeout");
         dispatch_sync(feedback[1], ^{});   /* every feedback handler of this commit has run */
     }
@@ -1233,7 +1242,7 @@ int main(int argc, const char **argv)
                         @"stitched", @"stitched-load", @"stitched-writer",
                         @"mixed-3to4", @"mixed-3to4-early", @"mixed-4to3", @"mixed-4to3-early",
                         @"mixed-held", @"mixed-held-early", @"event-set", @"event-set-same",
-                        @"cpu-wait", @"cpu-wait-early", @"cpu-wait-none",
+                        @"cpu-wait", @"cpu-wait-early", @"cpu-wait-none", @"cpu-wait-shared",
                         @"event-churn", @"alias-placed", @"alias-barrier",
                         @"consumer-buffer", @"consumer-buffers", @"consumer-commits",
                         @"consumer-intervening", @"chain-empty", @"chain-before-blit", @"chain-blit", @"chain-fence",

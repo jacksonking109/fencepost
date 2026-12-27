@@ -47,6 +47,7 @@ WHY = {
     "rw-texture": "no Metal 4 ordering covers Dispatch -> Dispatch",
     "event-set-same": "no Metal 4 ordering covers Blit -> Blit",
     "cpu-wait-early": "no Metal 4 ordering covers Blit -> Blit",
+    "cpu-wait-shared": "no Metal 4 ordering covers Blit -> Blit",
     "cpu-wait-none": "no Metal 4 ordering covers Blit -> Blit",
     "alias-placed": "no Metal 4 ordering covers Blit -> Blit; the two resources share heap memory, so they need the "
                     "ordering one resource would (in D3D12, an aliasing barrier)",
@@ -138,7 +139,7 @@ def check_suite(arch, directory):
                  "stitched", "stitched-load", "stitched-writer",
                  "mixed-3to4", "mixed-3to4-early", "mixed-4to3", "mixed-4to3-early",
                  "mixed-held", "mixed-held-early", "event-set", "event-set-same",
-                 "cpu-wait", "cpu-wait-early", "cpu-wait-none",
+                 "cpu-wait", "cpu-wait-early", "cpu-wait-none", "cpu-wait-shared",
                  "event-churn", "alias-placed", "alias-barrier",
                  "consumer-buffer", "consumer-buffers", "consumer-commits",
                  "consumer-intervening", "chain-empty", "chain-before-blit", "chain-blit", "chain-fence",
@@ -167,4 +168,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="fencepost-mtl4-races-") as directory:
         check_suite(args.arch, Path(directory))
-    print(f"{args.arch}: 80 Metal 4 verdicts {RUNS} times each, race ring dump and clean benchmark passed")
+    print(f"{args.arch}: 81 Metal 4 verdicts {RUNS} times each, race ring dump and clean benchmark passed")

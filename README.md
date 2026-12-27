@@ -481,6 +481,8 @@ in Xcode. Metal 4 game capture under Wine and simultaneous native ends on the sa
     fragment stage, transitively. A `waitUntilSignaledValue:timeoutMS:` that returns `YES` counts the same way for the
     one signal that reaches the value. Metal 3 command buffers only, and only when their status is Completed. On
     Metal 4, that wait marks the work before the signal on its own queue done, even when commit feedback comes later.
+    Work that reached that queue through an earlier event wait is not marked until its own feedback comes, so an app
+    that goes by the last signal of such a chain can get a false race report.
 - **Ancestor sets:** for each node and stage, fencepost keeps a bitset of everything ordered before it, over a sliding
   window of 4096 nodes. A query is one bit test.
 - **When analysis runs:** at `commit`. A node whose event wait is not yet signalled waits until it is, or until the CPU
@@ -514,7 +516,8 @@ The summary reports blind spots where it can identify them.
 - **Event signals** are taken to follow all earlier work on their queue.
 - **Event waits** are judged with the signals and CPU sets known when the wait is analysed. A signal committed
   later that would have released it first is not seen. A program that lowers an event's value is outside these
-  rules. A wait still held back when the process exits is never analysed; the exit summary counts them.
+  rules, and so is one that sets it from the CPU past a signal still to come, to let waiters go. A wait still held
+  back when the process exits is never analysed; the exit summary counts them.
 - **Retired work:** a command buffer that completed before the next commit is treated as ordered. A race whose window
   closed that way on this run is missed.
 - **Completion read from an event:** fencepost does not see an app read a shared event's `signaledValue`. An app that
@@ -713,7 +716,7 @@ pipeline retries and simulated feedback errors. `mtl4frames --long` exercises fr
 
 ## Results so far
 
-**Metal 4 on arm64 and Rosetta (0.4.3).** All 80 race verdicts passed three times per slice.
+**Metal 4 on arm64 and Rosetta (0.4.3).** All 81 race verdicts passed three times per slice.
 The detector caught the missing barrier, wrong-stage barrier, premature event signal and missing aliasing barrier.
 The frame workload and the 10,000-draw benchmark produced zero race reports.
 
