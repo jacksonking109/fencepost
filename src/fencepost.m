@@ -7390,7 +7390,9 @@ static void mtl4_signal_passed(fp_node *signal)
     for (fp_node *p = signal; p && p->queue_seq >= producer->mtl4_event_completed_through;
          p = node_get(p->mtl4_previous)) {
         if (p->kind == FPK_SIGNAL) continue;   /* signal retirement has its own completion checkpoint */
-        if (!p->done_tick) p->done_tick = g_tick;
+        if (p->done_tick) continue;
+        p->done_tick = g_tick;
+        p->done_seen = 1;   /* it completed: cb_mark_done() now passes over it, and ready() needs to know */
     }
     producer->mtl4_event_completed_through = MAX(producer->mtl4_event_completed_through, signal->queue_seq + 1);
 }
